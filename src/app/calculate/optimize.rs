@@ -499,18 +499,23 @@ impl Optimizer {
         // Report the initial state.
         self.apply_weights(tx, 0.0);
 
-        // Budgets are capped so that even a 1024x1024 grid finishes in a few
-        // seconds instead of minutes.
+        // Budgets are capped so that even a 900x900 or 1024x1024 grid finishes
+        // in a couple of seconds instead of minutes: not only the trials per
+        // generation, but also the number of generations shrink for big grids.
+        const GUIDED_BUDGET: u32 = 20_000_000;
+        const LOCAL_BUDGET: u32 = 16_000_000;
+        const FINAL_BUDGET: u32 = 4_000_000;
         const GUIDED_TRIALS_CAP: u32 = 1_200_000;
-        const LOCAL_TRIALS_CAP: u32 = 1_200_000;
+        const LOCAL_TRIALS_CAP: u32 = 1_000_000;
 
         // ----- Phase 1: colour-guided swaps --------------------------------
         let active_n = self.active.len().max(1) as u32;
         let guided_gen_trials = (active_n.saturating_mul(10))
             .min(GUIDED_TRIALS_CAP)
             .max(LANES as u32 * 4);
+        let max_guided_gens = (GUIDED_BUDGET / guided_gen_trials).clamp(6, 40);
         let mut guided_gens = 0;
-        while guided_gens < 40 {
+        while guided_gens < max_guided_gens {
             if cancel.load(Ordering::Relaxed) {
                 tx.send(ProgressMsg::Cancelled);
                 return None;
@@ -533,10 +538,16 @@ impl Optimizer {
         }
 
         // ----- Phase 2: local random refinement ----------------------------
-        let mut radius = (self.w as i32 / 8).max(3);
+        // The radius starts at a fraction of the grid and shrinks geometrically
+        // down to 2 cells, spread evenly over the available generations so the
+        // final passes always polish the nearest neighbours.
+        let start_radius = (self.w as i32 / 8).max(3);
+        let mut radius = start_radius;
         let local_gen_trials = ((n as u32).saturating_mul(6))
             .min(LOCAL_TRIALS_CAP)
             .max(LANES as u32 * 8);
+        let max_local_gens = (LOCAL_BUDGET / local_gen_trials).clamp(8, 45);
+        let decay = (2.0_f32 / start_radius as f32).powf(1.0 / max_local_gens.max(1) as f32);
         let mut local_gens = 0;
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -553,11 +564,10 @@ impl Optimizer {
             if radius <= 2 && accepted * 500 < done_trials {
                 break;
             }
-            radius = ((radius as f32) * 0.86).floor() as i32;
-            radius = radius.max(1);
-            if local_gens > 45 || (radius <= 2 && local_gens > 30) {
+            if local_gens >= max_local_gens {
                 break;
             }
+            radius = ((radius as f32) * decay).floor().max(2.0) as i32;
             if last_report.elapsed().as_millis() >= 60 {
                 progress = (progress + 0.08).min(0.97);
                 self.apply_weights(tx, progress);
@@ -566,14 +576,16 @@ impl Optimizer {
         }
 
         // ----- Phase 3: another short guided pass --------------------------
-        for _ in 0..8 {
+        let final_trials = (guided_gen_trials / 2).max(LANES as u32 * 4);
+        let max_final_gens = (FINAL_BUDGET / final_trials).clamp(2, 8);
+        for _ in 0..max_final_gens {
             if cancel.load(Ordering::Relaxed) {
                 tx.send(ProgressMsg::Cancelled);
                 return None;
             }
             let mut accepted = 0u32;
             let mut done_trials = 0u32;
-            while done_trials < guided_gen_trials / 2 {
+            while done_trials < final_trials {
                 accepted += self.run_batch(true, 0);
                 done_trials += LANES as u32;
             }

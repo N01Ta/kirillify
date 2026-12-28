@@ -1,7 +1,7 @@
 use std::mem;
+use std::sync::OnceLock;
 
 use image::ImageBuffer;
-use rayon::prelude::*;
 
 use crate::app::{SeedColor, SeedPos, preset::Preset};
 
@@ -11,6 +11,12 @@ const SETTLE_SPEED_CELLS: f32 = 0.10;
 
 pub const DST_FORCE: f32 = 0.13;
 pub const COHESION: f32 = 0.8;
+
+/// Below this number of cells the simulation runs on the calling thread only.
+const PARALLEL_MIN_CELLS: usize = 32_768;
+/// Upper bound for worker threads (UI thread also participates in each phase
+/// because `thread::scope` blocks it until the work is done).
+const MAX_THREADS: usize = 8;
 
 /// Tunable "physics" of the morph animation (does not change the final
 /// arrangement, only how the pixels travel there).
@@ -29,6 +35,18 @@ impl Default for AnimSettings {
             cohesion: COHESION,
         }
     }
+}
+
+fn worker_threads(cells: usize) -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    let available = *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, MAX_THREADS)
+    });
+    // No point in spawning threads for tiny chunks.
+    available.min(cells.div_ceil(4096)).max(1)
 }
 
 /// Creates the initial seeds, colors and simulation for a finished preset,
@@ -150,6 +168,15 @@ impl CellBody {
             (dy * dist * factor) / sidelen,
         )
     }
+
+    #[inline(always)]
+    fn integrate(&mut self, pos: &mut SeedPos, ax: f32, ay: f32) {
+        self.velx = (self.velx + ax) * 0.97;
+        self.vely = (self.vely + ay) * 0.97;
+        pos.xy[0] += self.velx.clamp(-MAX_VELOCITY, MAX_VELOCITY);
+        pos.xy[1] += self.vely.clamp(-MAX_VELOCITY, MAX_VELOCITY);
+        self.age += 1;
+    }
 }
 
 /// Force that keeps particles inside the canvas.
@@ -186,6 +213,77 @@ fn neighbour_weight(pos: &SeedPos, other: &SeedPos, pixel_size: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Total acceleration for cell `i`: walls + destination + neighbours
+/// (repulsion, cohesion and velocity alignment).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn force_for_cell(
+    i: usize,
+    cells: &[CellBody],
+    positions: &[SeedPos],
+    head: &[u32],
+    next: &[u32],
+    grid: usize,
+    pixel_size: f32,
+    sidelen_f: f32,
+    cohesion: f32,
+) -> (f32, f32) {
+    let cell = &cells[i];
+    let pos = &positions[i];
+    let (mut ax, mut ay) = wall_force(pos, sidelen_f, pixel_size);
+    let (dst_x, dst_y) = cell.dst_force_acc(pos, sidelen_f);
+    ax += dst_x;
+    ay += dst_y;
+
+    let mut avg_xvel = 0.0;
+    let mut avg_yvel = 0.0;
+    let mut count = 0.0;
+
+    let col = (pos.xy[0] / pixel_size) as i32;
+    let row = (pos.xy[1] / pixel_size) as i32;
+    let row_min = (row - 1).max(0) as usize;
+    let row_max = (row + 1).min(grid as i32 - 1) as usize;
+    let col_min = (col - 1).max(0) as usize;
+    let col_max = (col + 1).min(grid as i32 - 1) as usize;
+    let n = cells.len();
+
+    // Net neighbour push: repulsion (-1) plus cohesion (+cohesion * 0.8).
+    let push_factor = cohesion * 0.8 - 1.0;
+    for nrow in row_min..=row_max {
+        let row_base = nrow * grid;
+        for ncol in col_min..=col_max {
+            let mut j = head[row_base + ncol];
+            while j != u32::MAX {
+                let other = j as usize;
+                j = next[other];
+                if other == i || other >= n {
+                    continue;
+                }
+                let other_pos = &positions[other];
+                let w = neighbour_weight(pos, other_pos, pixel_size);
+                if w > 0.0 {
+                    let ox = other_pos.xy[0] - pos.xy[0];
+                    let oy = other_pos.xy[1] - pos.xy[1];
+                    ax += ox * w * push_factor;
+                    ay += oy * w * push_factor;
+                    avg_xvel += cells[other].velx * w;
+                    avg_yvel += cells[other].vely * w;
+                    count += w;
+                }
+            }
+        }
+    }
+
+    if count > 0.0 {
+        avg_xvel /= count;
+        avg_yvel /= count;
+        ax += (avg_xvel - cell.velx) * ALIGNMENT_FACTOR;
+        ay += (avg_yvel - cell.vely) * ALIGNMENT_FACTOR;
+    }
+
+    (ax, ay)
 }
 
 pub struct Sim {
@@ -241,92 +339,106 @@ impl Sim {
         }
 
         let sidelen_f = sidelen as f32;
-        let head = &self.grid_head;
-        let next = &self.grid_next;
-        let cells = &self.cells;
         let cohesion = self.cohesion;
-        let positions_ro: &[SeedPos] = positions;
+        let threads = if n >= PARALLEL_MIN_CELLS {
+            worker_threads(n)
+        } else {
+            1
+        };
 
-        // Forces (parallel over cells; every cell only reads its neighbours).
-        self.acc.par_iter_mut().enumerate().for_each(|(i, out)| {
-            let cell = &cells[i];
-            let pos = &positions_ro[i];
-            let (mut ax, mut ay) = wall_force(pos, sidelen_f, pixel_size);
-            let (dx, dy) = cell.dst_force_acc(pos, sidelen_f);
-            ax += dx;
-            ay += dy;
+        if threads <= 1 {
+            // Small grids: plain single-threaded loop, no thread overhead.
+            for i in 0..n {
+                self.acc[i] = force_for_cell(
+                    i,
+                    &self.cells,
+                    positions,
+                    &self.grid_head,
+                    &self.grid_next,
+                    grid,
+                    pixel_size,
+                    sidelen_f,
+                    cohesion,
+                );
+            }
+            for ((cell, pos), &(ax, ay)) in self
+                .cells
+                .iter_mut()
+                .zip(positions.iter_mut())
+                .zip(self.acc.iter())
+            {
+                cell.integrate(pos, ax, ay);
+            }
+            return;
+        }
 
-            let mut avg_xvel = 0.0;
-            let mut avg_yvel = 0.0;
-            let mut count = 0.0;
+        // Large grids: short-lived scoped threads (no idle spinning threads
+        // between frames, unlike a global thread pool).
 
-            if i < next.len() {
-                let col = (pos.xy[0] / pixel_size) as i32;
-                let row = (pos.xy[1] / pixel_size) as i32;
-                let row_min = (row - 1).max(0) as usize;
-                let row_max = (row + 1).min(grid as i32 - 1) as usize;
-                let col_min = (col - 1).max(0) as usize;
-                let col_max = (col + 1).min(grid as i32 - 1) as usize;
-                for nrow in row_min..=row_max {
-                    let row_base = nrow * grid;
-                    for ncol in col_min..=col_max {
-                        let mut j = head[row_base + ncol];
-                        while j != u32::MAX {
-                            let other = j as usize;
-                            j = next[other];
-                            if other == i || other >= n {
-                                continue;
-                            }
-                            let other_pos = &positions_ro[other];
-                            let w = neighbour_weight(pos, other_pos, pixel_size);
-                            if w > 0.0 {
-                                let ox = other_pos.xy[0] - pos.xy[0];
-                                let oy = other_pos.xy[1] - pos.xy[1];
-                                // Repulsion from the neighbour.
-                                ax -= ox * w;
-                                ay -= oy * w;
-                                // Cohesion with the rest of the swarm.
-                                ax += ox * w * cohesion * 0.8;
-                                ay += oy * w * cohesion * 0.8;
-
-                                avg_xvel += cells[other].velx * w;
-                                avg_yvel += cells[other].vely * w;
-                                count += w;
-                            }
+        // Phase 1: forces (parallel over cells; every cell reads its neighbours).
+        {
+            let cells = &self.cells;
+            let positions_ro: &[SeedPos] = positions;
+            let head = &self.grid_head;
+            let next = &self.grid_next;
+            let chunk = n.div_ceil(threads);
+            std::thread::scope(|scope| {
+                let mut rest = self.acc.as_mut_slice();
+                let mut start = 0usize;
+                while start < n {
+                    let len = chunk.min(n - start);
+                    let (acc_chunk, tail) = rest.split_at_mut(len);
+                    rest = tail;
+                    scope.spawn(move || {
+                        for (j, out) in acc_chunk.iter_mut().enumerate() {
+                            let i = start + j;
+                            *out = force_for_cell(
+                                i,
+                                cells,
+                                positions_ro,
+                                head,
+                                next,
+                                grid,
+                                pixel_size,
+                                sidelen_f,
+                                cohesion,
+                            );
                         }
-                    }
+                    });
+                    start += len;
                 }
-            }
-
-            if count > 0.0 {
-                avg_xvel /= count;
-                avg_yvel /= count;
-                ax += (avg_xvel - cell.velx) * ALIGNMENT_FACTOR;
-                ay += (avg_yvel - cell.vely) * ALIGNMENT_FACTOR;
-            }
-
-            *out = (ax, ay);
-        });
-
-        // Integration (also parallel).
-        let acc = &self.acc;
-        let cells_mut = &mut self.cells;
-        positions
-            .par_iter_mut()
-            .zip(cells_mut.par_iter_mut())
-            .zip(acc.par_iter())
-            .for_each(|((pos, cell), &(ax, ay))| {
-                cell.velx = (cell.velx + ax) * 0.97;
-                cell.vely = (cell.vely + ay) * 0.97;
-                if cell.velx == 0.0 && cell.vely == 0.0 {
-                    // Keep the deterministic small push for cells sitting
-                    // exactly on top of each other (it is applied via the
-                    // cohesion/repulsion terms above).
-                }
-                pos.xy[0] += cell.velx.clamp(-MAX_VELOCITY, MAX_VELOCITY);
-                pos.xy[1] += cell.vely.clamp(-MAX_VELOCITY, MAX_VELOCITY);
-                cell.age += 1;
             });
+        }
+
+        // Phase 2: integration (also parallel).
+        {
+            let acc = &self.acc;
+            let cells = &mut self.cells;
+            let chunk = n.div_ceil(threads);
+            std::thread::scope(|scope| {
+                let mut pos_rest: &mut [SeedPos] = positions;
+                let mut cells_rest: &mut [CellBody] = cells;
+                let mut acc_rest: &[(f32, f32)] = acc;
+                while !pos_rest.is_empty() {
+                    let len = chunk.min(pos_rest.len());
+                    let (pos_chunk, pos_tail) = pos_rest.split_at_mut(len);
+                    let (cells_chunk, cells_tail) = cells_rest.split_at_mut(len);
+                    let (acc_chunk, acc_tail) = acc_rest.split_at(len);
+                    pos_rest = pos_tail;
+                    cells_rest = cells_tail;
+                    acc_rest = acc_tail;
+                    scope.spawn(move || {
+                        for ((pos, cell), &(ax, ay)) in pos_chunk
+                            .iter_mut()
+                            .zip(cells_chunk.iter_mut())
+                            .zip(acc_chunk.iter())
+                        {
+                            cell.integrate(pos, ax, ay);
+                        }
+                    });
+                }
+            });
+        }
     }
 
     pub fn set_assignments(&mut self, assignments: Vec<usize>, sidelen: u32) {

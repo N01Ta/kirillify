@@ -275,6 +275,8 @@ pub struct KirillifyApp {
     pub(crate) gpu: GpuCanvas,
     egui_tex_id: Option<egui::TextureId>,
     tex_dirty: bool,
+    /// Whether the GPU canvas content has to be (re)rendered this frame.
+    pub(crate) gpu_content_dirty: bool,
     current_filter_mode: wgpu::FilterMode,
 
     // ----- GUI caches -----
@@ -1580,6 +1582,7 @@ impl KirillifyApp {
             gpu,
             egui_tex_id: None,
             tex_dirty: false,
+            gpu_content_dirty: true,
             current_filter_mode: wgpu::FilterMode::Nearest,
 
             builtin_refs,

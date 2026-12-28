@@ -157,6 +157,18 @@ pub fn weights_for_grid(subject: &SubjectMask, sidelen: u32) -> Option<Vec<u8>> 
 type MaskKey = (u64, u32, u32, u32, u32);
 
 static MASK_CACHE: OnceLock<Mutex<Option<(MaskKey, SubjectMask)>>> = OnceLock::new();
+/// Only one neural-network inference may run at a time: cancelled worker
+/// threads finishing an inference would otherwise multiply memory usage.
+static INFER_LOCK: Mutex<()> = Mutex::new(());
+
+fn cached_mask(key: MaskKey) -> Option<SubjectMask> {
+    let cell = MASK_CACHE.get_or_init(|| Mutex::new(None));
+    let guard = cell.lock().ok()?;
+    guard
+        .as_ref()
+        .filter(|(k, _)| *k == key)
+        .map(|(_, mask)| mask.clone())
+}
 
 /// Weights for the target grid of a job. The (slow) neural network inference is
 /// cached per reference image, transform and crop, so changing resolution or
@@ -175,29 +187,23 @@ pub fn weights_for_job(
         crop.y.to_bits(),
         crop.scale.to_bits(),
     );
-    let mask = {
-        let cell = MASK_CACHE.get_or_init(|| Mutex::new(None));
-        let cached = {
-            let guard = cell.lock().ok();
-            guard.as_ref().and_then(|g| {
-                g.as_ref()
-                    .filter(|(k, _)| *k == key)
-                    .map(|(_, mask)| mask.clone())
-            })
-        };
-        match cached {
-            Some(mask) => Some(mask),
-            None => match detect_subject(reference, crop) {
-                Ok(mask) => {
-                    if let Ok(mut guard) = cell.lock() {
-                        *guard = Some((key, mask.clone()));
-                    }
-                    Some(mask)
-                }
-                Err(_) => None,
-            },
+    let mut mask = cached_mask(key);
+    if mask.is_none() {
+        // Serialize inferences and re-check the cache after acquiring the lock:
+        // a previous worker may have computed exactly this mask meanwhile.
+        let _guard = INFER_LOCK.lock().ok();
+        mask = cached_mask(key);
+        if mask.is_none()
+            && let Ok(new_mask) = detect_subject(reference, crop)
+        {
+            if let Some(cell) = MASK_CACHE.get()
+                && let Ok(mut guard) = cell.lock()
+            {
+                *guard = Some((key, new_mask.clone()));
+            }
+            mask = Some(new_mask);
         }
-    };
+    }
     let fallback = || vec![255u8; (sidelen * sidelen) as usize];
     match mask {
         Some(mask) => weights_for_grid(&mask, sidelen).unwrap_or_else(fallback),

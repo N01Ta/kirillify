@@ -28,7 +28,6 @@ image = { version = "0.25.6", default-features = false, features = [
 pathfinding = "4.13.0"
 indexmap = "2.11.0"
 frand = "0.10.1"
-rayon = "1.10"
 
 rfd = "0.15.4"
 gif = "0.13.3"

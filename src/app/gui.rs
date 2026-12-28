@@ -683,6 +683,7 @@ impl KirillifyApp {
                         data,
                     }) => {
                         self.preview_image = image::ImageBuffer::from_vec(width, height, data);
+                        self.gpu_content_dirty = true;
                     }
                     Ok(ProgressMsg::Done(preset)) => {
                         finished = Some(Ok(preset));
@@ -864,6 +865,7 @@ impl KirillifyApp {
         if let Some(preset) = self.last_good.as_ref().map(|g| g.preset.clone()) {
             self.gpu.change_sim(device, queue, preset);
             self.preview.restart(true);
+            self.gpu_content_dirty = true;
         }
     }
 
@@ -878,9 +880,16 @@ impl KirillifyApp {
     }
 
     /// Advances the preview animation according to the playback speed.
-    fn advance_preview(&mut self, ctx: &egui::Context, device: &wgpu::Device, queue: &wgpu::Queue) {
+    /// Returns `true` when the simulation state (and therefore the GPU canvas)
+    /// changed and needs to be re-rendered.
+    fn advance_preview(
+        &mut self,
+        ctx: &egui::Context,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> bool {
         if !self.preview.playing || self.last_good.is_none() {
-            return;
+            return false;
         }
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
 
@@ -890,16 +899,20 @@ impl KirillifyApp {
                 if self.preview.hold_time >= 1.0 {
                     self.change_sim_from_last_good(device, queue);
                     self.preview.restart(true);
+                    return true;
                 }
             } else {
                 self.preview.playing = false;
             }
-            return;
+            return false;
         }
 
         self.preview.step_accum += dt * SIM_HZ * self.playback_speed;
         let mut steps = self.preview.step_accum.floor() as u32;
         self.preview.step_accum -= steps as f32;
+        if steps == 0 {
+            return false;
+        }
         // Never simulate huge amounts in one frame after a lag spike.
         steps = steps.min(120);
 
@@ -918,6 +931,7 @@ impl KirillifyApp {
                 break;
             }
         }
+        true
     }
 
     /// Resizes the GPU canvas. The egui texture registration has to be renewed
@@ -925,11 +939,13 @@ impl KirillifyApp {
     fn resize_canvas(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         self.gpu.resize_textures(device, size, false);
         self.tex_dirty = true;
+        self.gpu_content_dirty = true;
     }
 
     fn change_sim_from_last_good(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if let Some(preset) = self.last_good.as_ref().map(|g| g.preset.clone()) {
             self.gpu.change_sim(device, queue, preset);
+            self.gpu_content_dirty = true;
         }
     }
 
@@ -943,8 +959,11 @@ impl KirillifyApp {
 
         if self.preview_image.is_some() || self.job.is_some() {
             // Algorithm preview mode: show intermediate results from the worker.
-            if let Some(img) = &self.preview_image {
+            if self.gpu_content_dirty
+                && let Some(img) = &self.preview_image
+            {
                 self.gpu.upload_preview_image(&rs.queue, img);
+                self.gpu_content_dirty = false;
             }
             return;
         }
@@ -953,13 +972,17 @@ impl KirillifyApp {
             return;
         }
 
-        // Animation preview mode.
-        self.advance_preview(ctx, &rs.device, &rs.queue);
+        // Animation preview mode. Only re-render when something moved: while
+        // paused or holding the last frame this saves a lot of GPU/CPU work.
+        let stepped = self.advance_preview(ctx, &rs.device, &rs.queue);
         if self.preview_image.is_some() || self.job.is_some() {
             return;
         }
-        self.gpu.upload_seeds(&rs.queue);
-        self.gpu.run_gpu(&rs.device, &rs.queue);
+        if stepped || self.gpu_content_dirty {
+            self.gpu.upload_seeds(&rs.queue);
+            self.gpu.run_gpu(&rs.device, &rs.queue);
+            self.gpu_content_dirty = false;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2515,8 +2538,16 @@ impl App for KirillifyApp {
         self.modals_ui(ctx, &mut actions);
         self.run_actions(actions, device, queue, now);
 
-        // Keep repainting: the preview animates, the worker streams progress
-        // and readbacks complete asynchronously.
-        ctx.request_repaint();
+        // While something is animating or computing, keep repainting every
+        // frame. When everything is idle, egui wakes us up on input events.
+        let keep_repainting = self.job.is_some()
+            || self.export.is_some()
+            || self.preview.playing
+            || self.dirty
+            || self.export_modal.is_some()
+            || self.error_message.is_some();
+        if keep_repainting {
+            ctx.request_repaint();
+        }
     }
 }
