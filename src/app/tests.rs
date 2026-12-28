@@ -130,8 +130,8 @@ fn genetic_algorithm_produces_a_permutation() {
 
 #[test]
 fn another_variant_gives_another_layout() {
-    let a = run_job(3, 2, 64, 13, true, 0);
-    let b = run_job(3, 2, 64, 13, true, 1);
+    let a = run_job(3, 0, 64, 13, true, 0);
+    let b = run_job(3, 0, 64, 13, true, 1);
     assert_ne!(a.assignments, b.assignments);
 }
 
@@ -172,7 +172,7 @@ fn optimal_algorithm_matches_tiny_grid() {
         reference_id: 3000,
         reference_transform: 0,
         reference: builtin(assets::BUILTIN_REFERENCES, 1),
-        background: builtin(assets::BUILTIN_BACKGROUNDS, 2),
+        background: builtin(assets::BUILTIN_BACKGROUNDS, 1),
         target_crop: CropScale::identity(),
         source_crop: CropScale::identity(),
         sidelen: 16,
@@ -317,12 +317,14 @@ fn render_final_frames() {
     let Some((device, queue)) = headless_device() else {
         panic!("no GPU adapter");
     };
-    let cases: [(usize, usize, u32, bool, &str); 5] = [
+    let cases: [(usize, usize, u32, bool, &str); 7] = [
+        (3, 0, 128, true, "pic4_back1_128_subject"),
+        (3, 1, 128, true, "pic4_back2_128_subject"),
         (0, 0, 128, true, "pic1_back1_128_subject"),
-        (0, 0, 256, true, "pic1_back1_256_subject"),
-        (1, 1, 128, true, "pic2_back2_128_subject"),
-        (3, 2, 128, true, "pic4_back3_128_subject"),
-        (1, 1, 128, false, "pic2_back2_128_full"),
+        (1, 0, 128, true, "pic2_back1_128_subject"),
+        (4, 0, 128, true, "pic5_back1_128_subject"),
+        (0, 1, 128, true, "pic1_back2_128_subject"),
+        (4, 1, 128, true, "pic5_back2_128_subject"),
     ];
     for (r, b, grid, focus, label) in cases {
         let started = std::time::Instant::now();
@@ -368,8 +370,8 @@ fn headless_export_produces_gif_and_mp4() {
     let Some((device, queue)) = headless_device() else {
         panic!("no GPU adapter available for the headless export test");
     };
-    // pic4 + back3: close-up face reference, gives a very recognisable result.
-    let preset = run_optimize(3, 2, 128, 13, true);
+    // pic4 + back1: close-up face reference, gives a very recognisable result.
+    let preset = run_optimize(3, 0, 128, 13, true);
     let speed = 1.0f32;
 
     for kind in [ExportKind::Gif, ExportKind::Mp4] {
@@ -441,7 +443,7 @@ fn prox0_animation_frames() {
     let Some((device, queue)) = headless_device() else {
         panic!("no GPU adapter");
     };
-    let preset = run_optimize(3, 2, 128, 0, true);
+    let preset = run_optimize(3, 0, 128, 0, true);
     let moved = preset
         .assignments
         .iter()
@@ -525,7 +527,7 @@ fn subject_mask_smoke() {
 fn bench_large() {
     for (grid, focus) in [(256u32, true), (512, true), (1024, true)] {
         let started = std::time::Instant::now();
-        let preset = run_job(3, 2, grid, 13, focus, 0);
+        let preset = run_job(3, 0, grid, 13, focus, 0);
         println!(
             "optimize grid {grid} focus={focus}: {:?} ({} cells)",
             started.elapsed(),

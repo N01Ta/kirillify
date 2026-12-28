@@ -44,10 +44,6 @@ pub const BUILTIN_BACKGROUNDS: &[BuiltinPic] = &[
         name: "back2",
         bytes: include_bytes!("../../pics/background/back2.png"),
     },
-    BuiltinPic {
-        name: "back3",
-        bytes: include_bytes!("../../pics/background/back3.jpg"),
-    },
 ];
 
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage, String> {
