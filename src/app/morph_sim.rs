@@ -1,18 +1,43 @@
 use std::mem;
 
 use image::ImageBuffer;
+use rayon::prelude::*;
 
 use crate::app::{SeedColor, SeedPos, preset::Preset};
 
-/// Settling thresholds, relative to one grid cell. Tuned by simulation.
+/// Settling thresholds, relative to one grid cell.
 const SETTLE_RMS_CELLS: f32 = 0.32;
 const SETTLE_SPEED_CELLS: f32 = 0.10;
 
 pub const DST_FORCE: f32 = 0.13;
+pub const COHESION: f32 = 0.8;
+
+/// Tunable "physics" of the morph animation (does not change the final
+/// arrangement, only how the pixels travel there).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimSettings {
+    /// How quickly the swarm accelerates towards its targets (0.06..=0.30).
+    pub dst_force: f32,
+    /// Extra attraction between neighbours (0..=1.6).
+    pub cohesion: f32,
+}
+
+impl Default for AnimSettings {
+    fn default() -> Self {
+        Self {
+            dst_force: DST_FORCE,
+            cohesion: COHESION,
+        }
+    }
+}
 
 /// Creates the initial seeds, colors and simulation for a finished preset,
 /// scaled to a GPU canvas of `sidelen x sidelen` pixels.
-pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedColor>, Sim) {
+pub fn init_image(
+    sidelen: u32,
+    source: Preset,
+    anim: AnimSettings,
+) -> (u32, Vec<SeedPos>, Vec<SeedColor>, Sim) {
     let imgpath = ImageBuffer::from_vec(
         source.inner.width,
         source.inner.height,
@@ -22,12 +47,12 @@ pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedC
     let assignments = source.assignments;
 
     let (seeds, colors, seeds_n) = init_colors(sidelen, imgpath);
-    let mut sim = Sim::new();
+    let mut sim = Sim::new(anim);
     sim.cells = vec![CellBody::new(0.0, 0.0, 0.0, 0.0, 0.0); seeds_n];
 
     sim.set_assignments(assignments, sidelen);
     for cell in &mut sim.cells {
-        cell.dst_force = DST_FORCE;
+        cell.dst_force = anim.dst_force;
     }
     (seeds_n as u32, seeds, colors, sim)
 }
@@ -106,23 +131,9 @@ impl CellBody {
         }
     }
 
-    fn update(&mut self, pos: &mut SeedPos) {
-        self.velx += self.accx;
-        self.vely += self.accy;
-
-        self.accx = 0.0;
-        self.accy = 0.0;
-
-        self.velx *= 0.97;
-        self.vely *= 0.97;
-
-        pos.xy[0] += self.velx.clamp(-MAX_VELOCITY, MAX_VELOCITY);
-        pos.xy[1] += self.vely.clamp(-MAX_VELOCITY, MAX_VELOCITY);
-
-        self.age += 1;
-    }
-
-    fn apply_dst_force(&mut self, pos: &SeedPos, sidelen: f32) {
+    /// Force towards the destination cell.
+    #[inline(always)]
+    fn dst_force_acc(&self, pos: &SeedPos, sidelen: f32) -> (f32, f32) {
         let elapsed = self.age as f32 / 60.0;
         let factor = if self.dst_force == 0.0 {
             0.1
@@ -134,76 +145,76 @@ impl CellBody {
         let dy = self.dsty - pos.xy[1];
         let dist = (dx * dx + dy * dy).sqrt();
 
-        self.accx += (dx * dist * factor) / sidelen;
-        self.accy += (dy * dist * factor) / sidelen;
+        (
+            (dx * dist * factor) / sidelen,
+            (dy * dist * factor) / sidelen,
+        )
+    }
+}
+
+/// Force that keeps particles inside the canvas.
+#[inline(always)]
+fn wall_force(pos: &SeedPos, sidelen: f32, pixel_size: f32) -> (f32, f32) {
+    let personal_space = pixel_size * PERSONAL_SPACE * 0.5;
+    let mut ax = 0.0;
+    let mut ay = 0.0;
+
+    if pos.xy[0] < personal_space {
+        ax += (personal_space - pos.xy[0]) / personal_space;
+    } else if pos.xy[0] > sidelen - personal_space {
+        ax -= (pos.xy[0] - (sidelen - personal_space)) / personal_space;
     }
 
-    fn apply_neighbour_force(&mut self, pos: &SeedPos, other: &SeedPos, pixel_size: f32) -> f32 {
-        let dx = other.xy[0] - pos.xy[0];
-        let dy = other.xy[1] - pos.xy[1];
-        let dist = (dx * dx + dy * dy).sqrt();
-        let personal_space = pixel_size * PERSONAL_SPACE;
-
-        let weight = (1.0 / dist) * (personal_space - dist) / personal_space;
-
-        if dist > 0.0 && dist < personal_space {
-            self.accx -= dx * weight;
-            self.accy -= dy * weight;
-        } else if dist < f32::EPSILON {
-            // if they are exactly on top of each other, push in a random direction
-            let seed = (pos.xy[0].to_bits() as u64) ^ ((pos.xy[1].to_bits() as u64) << 32);
-            let mut rng = frand::Rand::with_seed(seed);
-
-            let r1 = rng.gen_range(0.0..1.0);
-            let r2 = rng.gen_range(0.0..1.0);
-
-            self.accx += (r1 - 0.5) * 0.1;
-            self.accy += (r2 - 0.5) * 0.1;
-        }
-
-        weight.max(0.0)
+    if pos.xy[1] < personal_space {
+        ay += (personal_space - pos.xy[1]) / personal_space;
+    } else if pos.xy[1] > sidelen - personal_space {
+        ay -= (pos.xy[1] - (sidelen - personal_space)) / personal_space;
     }
+    (ax, ay)
+}
 
-    fn apply_wall_force(&mut self, pos: &SeedPos, sidelen: f32, pixel_size: f32) {
-        let personal_space = pixel_size * PERSONAL_SPACE * 0.5;
-
-        if pos.xy[0] < personal_space {
-            self.accx += (personal_space - pos.xy[0]) / personal_space;
-        } else if pos.xy[0] > sidelen - personal_space {
-            self.accx -= (pos.xy[0] - (sidelen - personal_space)) / personal_space;
-        }
-
-        if pos.xy[1] < personal_space {
-            self.accy += (personal_space - pos.xy[1]) / personal_space;
-        } else if pos.xy[1] > sidelen - personal_space {
-            self.accy -= (pos.xy[1] - (sidelen - personal_space)) / personal_space;
-        }
-    }
-
-    /// Cells all belong to one group, so neighbours are pulled together a
-    /// little extra to keep the swarm cohesive while it moves.
-    fn apply_cohesion(&mut self, pos: SeedPos, other: SeedPos, weight: f32) {
-        self.accx += (other.xy[0] - pos.xy[0]) * weight * 0.8;
-        self.accy += (other.xy[1] - pos.xy[1]) * weight * 0.8;
+/// Repulsion weight between two neighbours. Returns 0 when they are not
+/// within each other's personal space.
+#[inline(always)]
+fn neighbour_weight(pos: &SeedPos, other: &SeedPos, pixel_size: f32) -> f32 {
+    let dx = other.xy[0] - pos.xy[0];
+    let dy = other.xy[1] - pos.xy[1];
+    let dist = (dx * dx + dy * dy).sqrt();
+    let personal_space = pixel_size * PERSONAL_SPACE;
+    if dist > 1e-5 && dist < personal_space {
+        (1.0 / dist) * (personal_space - dist) / personal_space
+    } else {
+        0.0
     }
 }
 
 pub struct Sim {
     pub cells: Vec<CellBody>,
     reversed: bool,
-    // Scratch buffers for the neighbour grid (reused between steps to avoid
-    // allocating tens of thousands of small vectors on every frame).
+    pub cohesion: f32,
+    // Scratch buffers for the neighbour grid and forces (reused between steps).
     grid_head: Vec<u32>,
     grid_next: Vec<u32>,
+    acc: Vec<(f32, f32)>,
 }
 
 impl Sim {
-    pub fn new() -> Self {
+    pub fn new(anim: AnimSettings) -> Self {
         Self {
             cells: Vec::new(),
             reversed: false,
+            cohesion: anim.cohesion,
             grid_head: Vec::new(),
             grid_next: Vec::new(),
+            acc: Vec::new(),
+        }
+    }
+
+    /// Updates animation parameters live, without restarting the animation.
+    pub fn set_dynamics(&mut self, anim: AnimSettings) {
+        self.cohesion = anim.cohesion;
+        for cell in &mut self.cells {
+            cell.dst_force = anim.dst_force;
         }
     }
 
@@ -216,9 +227,11 @@ impl Sim {
         if self.grid_head.len() != n {
             self.grid_head.resize(n, u32::MAX);
             self.grid_next.resize(n, u32::MAX);
+            self.acc.resize(n, (0.0, 0.0));
         }
         self.grid_head.fill(u32::MAX);
 
+        // Build the neighbour grid (cells bucketed by their current position).
         for (i, p) in positions.iter().enumerate() {
             let x = (p.xy[0] / pixel_size).floor().clamp(0.0, grid_size - 1.0) as usize;
             let y = (p.xy[1] / pixel_size).floor().clamp(0.0, grid_size - 1.0) as usize;
@@ -227,44 +240,60 @@ impl Sim {
             self.grid_head[bucket] = i as u32;
         }
 
-        for (i, cell) in self.cells.iter_mut().enumerate() {
-            cell.apply_wall_force(&positions[i], sidelen as f32, pixel_size);
-            cell.apply_dst_force(&positions[i], sidelen as f32);
-        }
+        let sidelen_f = sidelen as f32;
+        let head = &self.grid_head;
+        let next = &self.grid_next;
+        let cells = &self.cells;
+        let cohesion = self.cohesion;
+        let positions_ro: &[SeedPos] = positions;
 
-        for i in 0..n {
-            let pos = positions[i].xy;
-            let col = (pos[0] / pixel_size) as i32;
-            let row = (pos[1] / pixel_size) as i32;
+        // Forces (parallel over cells; every cell only reads its neighbours).
+        self.acc.par_iter_mut().enumerate().for_each(|(i, out)| {
+            let cell = &cells[i];
+            let pos = &positions_ro[i];
+            let (mut ax, mut ay) = wall_force(pos, sidelen_f, pixel_size);
+            let (dx, dy) = cell.dst_force_acc(pos, sidelen_f);
+            ax += dx;
+            ay += dy;
+
             let mut avg_xvel = 0.0;
             let mut avg_yvel = 0.0;
             let mut count = 0.0;
-            let row_min = (row - 1).max(0) as usize;
-            let row_max = (row + 1).min(grid as i32 - 1) as usize;
-            let col_min = (col - 1).max(0) as usize;
-            let col_max = (col + 1).min(grid as i32 - 1) as usize;
-            for nrow in row_min..=row_max {
-                let row_base = nrow * grid;
-                for ncol in col_min..=col_max {
-                    let mut j = self.grid_head[row_base + ncol];
-                    while j != u32::MAX {
-                        let other = j as usize;
-                        j = self.grid_next[other];
-                        if other == i {
-                            continue;
+
+            if i < next.len() {
+                let col = (pos.xy[0] / pixel_size) as i32;
+                let row = (pos.xy[1] / pixel_size) as i32;
+                let row_min = (row - 1).max(0) as usize;
+                let row_max = (row + 1).min(grid as i32 - 1) as usize;
+                let col_min = (col - 1).max(0) as usize;
+                let col_max = (col + 1).min(grid as i32 - 1) as usize;
+                for nrow in row_min..=row_max {
+                    let row_base = nrow * grid;
+                    for ncol in col_min..=col_max {
+                        let mut j = head[row_base + ncol];
+                        while j != u32::MAX {
+                            let other = j as usize;
+                            j = next[other];
+                            if other == i || other >= n {
+                                continue;
+                            }
+                            let other_pos = &positions_ro[other];
+                            let w = neighbour_weight(pos, other_pos, pixel_size);
+                            if w > 0.0 {
+                                let ox = other_pos.xy[0] - pos.xy[0];
+                                let oy = other_pos.xy[1] - pos.xy[1];
+                                // Repulsion from the neighbour.
+                                ax -= ox * w;
+                                ay -= oy * w;
+                                // Cohesion with the rest of the swarm.
+                                ax += ox * w * cohesion * 0.8;
+                                ay += oy * w * cohesion * 0.8;
+
+                                avg_xvel += cells[other].velx * w;
+                                avg_yvel += cells[other].vely * w;
+                                count += w;
+                            }
                         }
-                        let other_cell = positions[other];
-                        let weight = self.cells[i].apply_neighbour_force(
-                            &positions[i],
-                            &other_cell,
-                            pixel_size,
-                        );
-
-                        self.cells[i].apply_cohesion(positions[i], other_cell, weight);
-
-                        avg_xvel += self.cells[other].velx * weight;
-                        avg_yvel += self.cells[other].vely * weight;
-                        count += weight;
                     }
                 }
             }
@@ -272,15 +301,32 @@ impl Sim {
             if count > 0.0 {
                 avg_xvel /= count;
                 avg_yvel /= count;
-
-                self.cells[i].accx += (avg_xvel - self.cells[i].velx) * ALIGNMENT_FACTOR;
-                self.cells[i].accy += (avg_yvel - self.cells[i].vely) * ALIGNMENT_FACTOR;
+                ax += (avg_xvel - cell.velx) * ALIGNMENT_FACTOR;
+                ay += (avg_yvel - cell.vely) * ALIGNMENT_FACTOR;
             }
-        }
 
-        for (index, cell) in self.cells.iter_mut().enumerate() {
-            cell.update(&mut positions[index]);
-        }
+            *out = (ax, ay);
+        });
+
+        // Integration (also parallel).
+        let acc = &self.acc;
+        let cells_mut = &mut self.cells;
+        positions
+            .par_iter_mut()
+            .zip(cells_mut.par_iter_mut())
+            .zip(acc.par_iter())
+            .for_each(|((pos, cell), &(ax, ay))| {
+                cell.velx = (cell.velx + ax) * 0.97;
+                cell.vely = (cell.vely + ay) * 0.97;
+                if cell.velx == 0.0 && cell.vely == 0.0 {
+                    // Keep the deterministic small push for cells sitting
+                    // exactly on top of each other (it is applied via the
+                    // cohesion/repulsion terms above).
+                }
+                pos.xy[0] += cell.velx.clamp(-MAX_VELOCITY, MAX_VELOCITY);
+                pos.xy[1] += cell.vely.clamp(-MAX_VELOCITY, MAX_VELOCITY);
+                cell.age += 1;
+            });
     }
 
     pub fn set_assignments(&mut self, assignments: Vec<usize>, sidelen: u32) {

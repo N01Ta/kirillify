@@ -4,26 +4,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use eframe::{App, Frame};
-use egui::{Align2, Color32, FontFamily, FontId, RichText, Stroke, TextureHandle};
+use egui::{Align, Align2, Color32, FontFamily, FontId, Layout, RichText, Stroke, TextureHandle};
 use image::RgbImage;
 
 use super::assets;
 use super::calculate::util::{
-    Algorithm, CropScale, JobInput, MAX_GRID, MAX_OPTIMAL_GRID, MAX_PROXIMITY, MIN_GRID,
-    MIN_OPTIMAL_GRID, MIN_PROXIMITY, effective_proximity,
+    Algorithm, CropScale, ImageTransform, JobInput, MAX_GRID, MAX_OPTIMAL_GRID, MAX_PROXIMITY,
+    MIN_GRID, MIN_OPTIMAL_GRID, MIN_PROXIMITY, effective_proximity,
 };
 use super::calculate::{self, ProgressMsg};
-use super::export::{ExportEncoder, ExportKind, MAX_EXPORT_FRAMES, SIM_HZ};
+use super::export::{
+    ExportEncoder, ExportKind, GIF_SIZE_OPTIONS, MAX_EXPORT_FRAMES, MP4_SIZE_OPTIONS, SIM_HZ,
+};
 use super::preset::Preset;
 use super::{
-    ACCENT, ACCENT_DIM, BORDER, CARD_BG, CropPreviewCache, ExportModal, ExportState, GpuCanvas,
-    JobHandle, KirillifyApp, LastGood, LoadedImage, OverlapCache, PANEL_BG, PREVIEW_RESOLUTION,
-    TEXT_DIM, UiParams,
+    ACCENT, ACCENT_SOFT, BG, BORDER, BuiltinEntry, CARD_BG, CropPreviewCache, CropPreviewKey,
+    ExportModal, ExportState, GpuCanvas, HAIRLINE, INPUT_BG, JobHandle, KirillifyApp, LastGood,
+    LoadedImage, ON_ACCENT, OverlapCache, OverlapKey, PANEL_BG, PREVIEW_RESOLUTION, TEXT, TEXT_DIM,
+    TEXT_FAINT, UiParams, ViewMode,
 };
 
 /// Debounce for slider changes: the algorithm restarts automatically a short
 /// moment after the last change.
 const RECOMPUTE_DEBOUNCE: f64 = 0.32;
+const SIDEBAR_WIDTH: f32 = 408.0;
+const OVERLAP_TEX_SIZE: u32 = 896;
 
 /// Actions collected while drawing the UI and executed afterwards, so that UI
 /// closures never need to call `&mut self` methods while borrowing fields.
@@ -43,8 +48,8 @@ pub(crate) enum UiAction {
     CloseError,
 }
 
-#[derive(Clone, Copy)]
-enum Role {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
     Reference,
     Background,
 }
@@ -84,66 +89,80 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
 }
 
 pub(crate) fn install_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = PANEL_BG;
-    visuals.window_fill = Color32::from_rgb(24, 24, 31);
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.extreme_bg_color = Color32::from_rgb(10, 10, 14);
-    visuals.faint_bg_color = Color32::from_rgb(26, 26, 34);
-    visuals.selection.bg_fill = Color32::from_rgb(88, 68, 160);
-    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.hyperlink_color = ACCENT;
-    visuals.window_corner_radius = egui::CornerRadius::same(14);
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL_BG;
+    v.window_fill = CARD_BG;
+    v.window_stroke = Stroke::new(1.0_f32, BORDER);
+    v.window_corner_radius = egui::CornerRadius::same(16);
+    v.menu_corner_radius = egui::CornerRadius::same(10);
+    v.extreme_bg_color = INPUT_BG;
+    v.faint_bg_color = Color32::from_rgb(32, 28, 25);
+    v.selection.bg_fill = Color32::from_rgb(96, 55, 33);
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    v.hyperlink_color = ACCENT;
+    v.code_bg_color = INPUT_BG;
 
-    visuals.widgets.noninteractive.bg_fill = CARD_BG;
-    visuals.widgets.noninteractive.weak_bg_fill = CARD_BG;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.widgets.noninteractive.fg_stroke =
-        Stroke::new(1.0_f32, Color32::from_rgb(228, 228, 238));
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = CARD_BG;
+    w.noninteractive.weak_bg_fill = CARD_BG;
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    w.noninteractive.corner_radius = egui::CornerRadius::same(10);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 38, 50);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(38, 38, 50);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 72));
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(232, 232, 240));
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    w.inactive.bg_fill = Color32::from_rgb(38, 34, 30);
+    w.inactive.weak_bg_fill = Color32::from_rgb(38, 34, 30);
+    w.inactive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
+    w.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    w.inactive.corner_radius = egui::CornerRadius::same(9);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(54, 54, 72);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 54, 72);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_DIM);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    w.hovered.bg_fill = Color32::from_rgb(52, 45, 39);
+    w.hovered.weak_bg_fill = Color32::from_rgb(52, 45, 39);
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(122, 86, 62));
+    w.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    w.hovered.corner_radius = egui::CornerRadius::same(9);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(72, 60, 116);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(72, 60, 116);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+    w.active.bg_fill = Color32::from_rgb(66, 52, 42);
+    w.active.weak_bg_fill = Color32::from_rgb(66, 52, 42);
+    w.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    w.active.corner_radius = egui::CornerRadius::same(9);
 
-    visuals.widgets.open.bg_fill = Color32::from_rgb(46, 46, 62);
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(46, 46, 62);
-    visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
+    w.open.bg_fill = Color32::from_rgb(46, 40, 35);
+    w.open.weak_bg_fill = Color32::from_rgb(46, 40, 35);
+    w.open.corner_radius = egui::CornerRadius::same(9);
 
-    ctx.set_visuals(visuals);
+    ctx.set_visuals(v);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(11.0, 5.0);
-    style.spacing.slider_width = 96.0;
-    style.spacing.interact_size.y = 26.0;
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.slider_width = 110.0;
+    style.spacing.slider_rail_height = 5.0;
+    style.spacing.interact_size.y = 28.0;
+    style.spacing.combo_width = 140.0;
+    style.spacing.scroll = egui::style::ScrollStyle::thin();
     style.text_styles.insert(
         egui::TextStyle::Body,
-        FontId::new(15.0, FontFamily::Proportional),
+        FontId::new(14.5, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        FontId::new(15.0, FontFamily::Proportional),
+        FontId::new(14.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
         FontId::new(12.5, FontFamily::Proportional),
     );
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        FontId::new(24.0, FontFamily::Name("bold".into())),
+    );
     ctx.set_style(style);
 }
+
+// ---------------------------------------------------------------------------
+// Small UI helpers
+// ---------------------------------------------------------------------------
 
 fn bold(size: f32, text: impl Into<String>) -> RichText {
     RichText::new(text)
@@ -151,9 +170,223 @@ fn bold(size: f32, text: impl Into<String>) -> RichText {
         .size(size)
 }
 
-// ---------------------------------------------------------------------------
-// Small drawing helpers
-// ---------------------------------------------------------------------------
+fn dim(size: f32, text: impl Into<String>) -> RichText {
+    RichText::new(text).size(size).color(TEXT_DIM)
+}
+
+fn faint(size: f32, text: impl Into<String>) -> RichText {
+    RichText::new(text).size(size).color(TEXT_FAINT)
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD_BG)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(16.0)
+        .inner_margin(egui::Margin::same(16))
+}
+
+fn modal_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD_BG)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(16.0)
+        .inner_margin(egui::Margin::same(20))
+}
+
+/// Darker rail, orange trailing fill and compact pale handle.
+fn style_slider(ui: &mut egui::Ui) {
+    ui.spacing_mut().interact_size.y = 20.0;
+    ui.spacing_mut().slider_rail_height = 5.0;
+    let w = &mut ui.visuals_mut().widgets;
+    w.inactive.bg_fill = Color32::from_rgb(62, 55, 48);
+    w.inactive.fg_stroke = Stroke::new(1.8_f32, Color32::from_rgb(236, 228, 216));
+    w.hovered.bg_fill = Color32::from_rgb(78, 68, 58);
+    w.hovered.fg_stroke = Stroke::new(1.8_f32, Color32::WHITE);
+    w.active.bg_fill = ACCENT;
+    w.active.fg_stroke = Stroke::new(1.8_f32, ACCENT);
+}
+
+/// Primary action button: persimmon fill, dark bold label, hand-made hover.
+fn accent_button(
+    ui: &mut egui::Ui,
+    label: impl Into<String>,
+    min_size: egui::Vec2,
+    enabled: bool,
+) -> egui::Response {
+    let hover = Color32::from_rgb(255, 140, 88);
+    let pressed = Color32::from_rgb(212, 97, 45);
+    let (fill, text_color) = if enabled {
+        (ACCENT, ON_ACCENT)
+    } else {
+        (
+            Color32::from_rgb(56, 47, 40),
+            Color32::from_rgb(132, 121, 108),
+        )
+    };
+    let hover_fill = if enabled { hover } else { fill };
+    let pressed_fill = if enabled { pressed } else { fill };
+    let label = label.into();
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        for (state, color) in [
+            (&mut widgets.inactive, fill),
+            (&mut widgets.hovered, hover_fill),
+            (&mut widgets.active, pressed_fill),
+        ] {
+            state.bg_fill = color;
+            state.weak_bg_fill = color;
+            state.bg_stroke = Stroke::NONE;
+            state.fg_stroke = Stroke::new(1.0_f32, text_color);
+        }
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(bold(14.5, label).color(text_color)).min_size(min_size),
+        )
+    })
+    .inner
+}
+
+/// Two-state pill switch, centred inside `total_width`. Returns the newly
+/// clicked index.
+fn segmented(
+    ui: &mut egui::Ui,
+    total_width: f32,
+    labels: &[&str],
+    selected: usize,
+) -> Option<usize> {
+    let seg_w = 118.0;
+    let gap = 2.0;
+    let pad = 3.0;
+    let height = 32.0;
+    let control_w = labels.len() as f32 * seg_w + (labels.len() - 1) as f32 * gap + pad * 2.0;
+    let (row_rect, _) =
+        ui.allocate_exact_size(egui::vec2(total_width, height), egui::Sense::hover());
+    let rect = egui::Rect::from_center_size(row_rect.center(), egui::vec2(control_w, height));
+    let painter = ui.painter_at(row_rect);
+    painter.rect_filled(rect, 11.0, INPUT_BG);
+    painter.rect_stroke(
+        rect,
+        11.0,
+        Stroke::new(1.0_f32, BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut clicked = None;
+    for (i, label) in labels.iter().enumerate() {
+        let x = rect.left() + pad + i as f32 * (seg_w + gap);
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(x, rect.top() + pad),
+            egui::vec2(seg_w, height - pad * 2.0),
+        );
+        let id = ui.id().with(("segmented", i));
+        let resp = ui.interact(seg_rect, id, egui::Sense::click());
+        let is_selected = i == selected;
+        let fill = if is_selected {
+            ACCENT_SOFT
+        } else if resp.hovered() {
+            Color32::from_rgb(34, 30, 26)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(seg_rect, 8.0, fill);
+        }
+        let color = if is_selected {
+            ACCENT
+        } else if resp.hovered() {
+            TEXT
+        } else {
+            TEXT_DIM
+        };
+        let family = if is_selected {
+            FontFamily::Name("bold".into())
+        } else {
+            FontFamily::Proportional
+        };
+        painter.text(
+            seg_rect.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            FontId::new(13.5, family),
+            color,
+        );
+        if resp.clicked() && !is_selected {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+fn chip_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let fill = if selected { ACCENT_SOFT } else { INPUT_BG };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, ACCENT)
+    } else {
+        Stroke::new(1.0_f32, HAIRLINE)
+    };
+    let color = if selected { ACCENT } else { TEXT_DIM };
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+        ui.add(
+            egui::Button::new(bold(12.5, label).color(color))
+                .fill(fill)
+                .stroke(stroke)
+                .min_size(egui::vec2(0.0, 24.0)),
+        )
+    })
+    .inner
+}
+
+/// Label on the left, current value on the right.
+fn setting_header(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(13.5).color(TEXT));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(value).size(13.0).color(TEXT_DIM));
+        });
+    });
+}
+
+fn full_slider_f32(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+) -> bool {
+    let width = (ui.available_width() - 4.0).max(40.0);
+    ui.scope(|ui| {
+        style_slider(ui);
+        ui.spacing_mut().slider_width = width;
+        ui.add(
+            egui::Slider::new(value, range)
+                .step_by(step)
+                .show_value(false),
+        )
+    })
+    .inner
+    .changed()
+}
+
+fn full_slider_i64(
+    ui: &mut egui::Ui,
+    value: &mut i64,
+    range: std::ops::RangeInclusive<i64>,
+    step: f64,
+) -> bool {
+    let width = (ui.available_width() - 4.0).max(40.0);
+    ui.scope(|ui| {
+        style_slider(ui);
+        ui.spacing_mut().slider_width = width;
+        ui.add(
+            egui::Slider::new(value, range)
+                .step_by(step)
+                .show_value(false),
+        )
+    })
+    .inner
+    .changed()
+}
 
 fn paint_spinner(
     painter: &egui::Painter,
@@ -182,17 +415,45 @@ fn paint_spinner(
     painter.circle_filled(center, 2.2, color);
 }
 
+/// Thin rounded progress bar (e.g. animation playback progress).
+fn paint_bar(ui: &mut egui::Ui, width: f32, height: f32, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    let radius = egui::CornerRadius::same((height * 0.5) as u8);
+    painter.rect_filled(rect, radius, Color32::from_rgb(46, 40, 35));
+    let frac = fraction.clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let mut fill_rect = rect;
+        fill_rect.set_width((rect.width() * frac).max(height * 0.6));
+        painter.rect_filled(fill_rect, radius, ACCENT);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Texture caches
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
 fn crop_preview_texture(
     ctx: &egui::Context,
     tex_name: &str,
-    image: &LoadedImage,
+    image_id: u64,
+    transform_bits: u32,
+    transformed: &RgbImage,
     crop: CropScale,
     size: u32,
     cache: &mut CropPreviewCache,
 ) -> TextureHandle {
-    let key = (image.id, crop, size);
+    let key: CropPreviewKey = (
+        image_id,
+        transform_bits,
+        crop.x.to_bits(),
+        crop.y.to_bits(),
+        crop.scale.to_bits(),
+        size,
+    );
     if cache.key != Some(key) || cache.tex.is_none() {
-        let cropped = crop.apply(&image.img, size);
+        let cropped = crop.apply(transformed, size);
         let color_image =
             egui::ColorImage::from_rgb([size as usize, size as usize], cropped.as_raw());
         match &mut cache.tex {
@@ -201,7 +462,7 @@ fn crop_preview_texture(
             }
             None => {
                 cache.tex = Some(ctx.load_texture(
-                    format!("{tex_name}_tex_{}", image.id),
+                    format!("{tex_name}_tex_{image_id}"),
                     color_image,
                     egui::TextureOptions::LINEAR,
                 ));
@@ -212,22 +473,56 @@ fn crop_preview_texture(
     cache.tex.clone().expect("crop preview texture exists")
 }
 
+/// Big crossfade of both cropped pictures: `blend_permille` 0 = only the
+/// background, 1000 = only the reference.
+#[allow(clippy::too_many_arguments)]
 fn overlap_texture(
     ctx: &egui::Context,
     cache: &mut OverlapCache,
-    reference: &LoadedImage,
-    ref_crop: CropScale,
-    background: &LoadedImage,
-    bg_crop: CropScale,
+    reference: &RgbImage,
+    reference_id: u64,
+    reference_transform: u32,
+    reference_crop: CropScale,
+    background: &RgbImage,
+    background_id: u64,
+    background_transform: u32,
+    background_crop: CropScale,
+    blend_permille: u16,
 ) -> TextureHandle {
-    const SIZE: u32 = 88;
-    let key = (reference.id, ref_crop, background.id, bg_crop);
+    let key = OverlapKey {
+        size: OVERLAP_TEX_SIZE,
+        blend_permille,
+        ref_id: reference_id,
+        ref_t: reference_transform,
+        ref_x: reference_crop.x.to_bits(),
+        ref_y: reference_crop.y.to_bits(),
+        ref_s: reference_crop.scale.to_bits(),
+        bg_id: background_id,
+        bg_t: background_transform,
+        bg_x: background_crop.x.to_bits(),
+        bg_y: background_crop.y.to_bits(),
+        bg_s: background_crop.scale.to_bits(),
+    };
     if cache.key != Some(key) || cache.tex.is_none() {
-        let a = ref_crop.apply(&reference.img, SIZE);
-        let b = bg_crop.apply(&background.img, SIZE);
-        let blended = blend_rgb_images(&a, &b, 0.5);
-        let color_image =
-            egui::ColorImage::from_rgb([SIZE as usize, SIZE as usize], blended.as_raw());
+        let a = reference_crop.apply(reference, OVERLAP_TEX_SIZE);
+        let b = background_crop.apply(background, OVERLAP_TEX_SIZE);
+        let t = blend_permille as f32 / 1000.0;
+        let data: Vec<u8> = if t <= 0.001 {
+            b.into_raw()
+        } else if t >= 0.999 {
+            a.into_raw()
+        } else {
+            let inv = 1.0 - t;
+            a.as_raw()
+                .iter()
+                .zip(b.as_raw().iter())
+                .map(|(&ca, &cb)| (inv * cb as f32 + t * ca as f32).round() as u8)
+                .collect()
+        };
+        let color_image = egui::ColorImage::from_rgb(
+            [OVERLAP_TEX_SIZE as usize, OVERLAP_TEX_SIZE as usize],
+            &data,
+        );
         match &mut cache.tex {
             Some(tex) => {
                 tex.set(color_image, egui::TextureOptions::LINEAR);
@@ -245,36 +540,6 @@ fn overlap_texture(
     cache.tex.clone().expect("overlap texture exists")
 }
 
-/// Luminance-preserving blend of two images, copied from obamify.
-fn blend_rgb_images(a: &RgbImage, b: &RgbImage, alpha: f32) -> RgbImage {
-    assert_eq!(a.dimensions(), b.dimensions());
-    let (w, h) = a.dimensions();
-    let k = alpha.clamp(0.0, 1.0);
-    let sigma = 1.5;
-    let a_blur = image::imageops::blur(a, sigma);
-    let b_blur = image::imageops::blur(b, sigma);
-
-    let mut out = RgbImage::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let pa = a.get_pixel(x, y);
-            let pb = b.get_pixel(x, y);
-            let ga = a_blur.get_pixel(x, y);
-            let gb = b_blur.get_pixel(x, y);
-
-            let mut rgb = [0u8; 3];
-            for c in 0..3 {
-                let l = 0.5 * (ga[c] as f32 + gb[c] as f32);
-                let ha = pa[c] as f32 - ga[c] as f32;
-                let hb = pb[c] as f32 - gb[c] as f32;
-                rgb[c] = (l + k * (ha + hb)).clamp(0.0, 255.0).round() as u8;
-            }
-            out.put_pixel(x, y, image::Rgb(rgb));
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // App logic
 // ---------------------------------------------------------------------------
@@ -286,8 +551,11 @@ impl KirillifyApp {
             proximity: self.proximity,
             algorithm: self.algorithm,
             focus_subject: self.focus_subject,
+            variant: self.variant,
             ref_crop: self.ref_crop,
             bg_crop: self.bg_crop,
+            ref_transform: self.ref_transform,
+            bg_transform: self.bg_transform,
         }
     }
 
@@ -296,11 +564,13 @@ impl KirillifyApp {
         self.proximity = p.proximity;
         self.algorithm = p.algorithm;
         self.focus_subject = p.focus_subject;
+        self.variant = p.variant;
         self.ref_crop = p.ref_crop;
         self.bg_crop = p.bg_crop;
+        self.ref_transform = p.ref_transform;
+        self.bg_transform = p.bg_transform;
         self.ref_preview.key = None;
         self.bg_preview.key = None;
-        self.overlap_preview.key = None;
     }
 
     /// Marks the current result as outdated and schedules an automatic
@@ -311,7 +581,6 @@ impl KirillifyApp {
         }
         self.dirty = true;
         self.paused = false;
-        self.overlap_preview.key = None;
         self.recompute_deadline = Some(if immediate {
             now
         } else {
@@ -334,8 +603,10 @@ impl KirillifyApp {
             builtin,
         });
         self.ref_crop.reset();
+        self.ref_transform = ImageTransform::identity();
         self.ref_preview.key = None;
         self.overlap_preview.key = None;
+        self.view_mode = ViewMode::Result;
         if self.both_images_loaded() {
             self.on_settings_edited(now, immediate);
         }
@@ -356,8 +627,10 @@ impl KirillifyApp {
             builtin,
         });
         self.bg_crop.reset();
+        self.bg_transform = ImageTransform::identity();
         self.bg_preview.key = None;
         self.overlap_preview.key = None;
+        self.view_mode = ViewMode::Result;
         if self.both_images_loaded() {
             self.on_settings_edited(now, immediate);
         }
@@ -439,8 +712,6 @@ impl KirillifyApp {
                     if !self.dirty && !self.paused {
                         self.apply_result(device, queue, preset, true);
                     }
-                    // Otherwise the result is already outdated: a new run is
-                    // scheduled and will replace the preview shortly.
                 }
                 Err(err) => {
                     self.preview_image = None;
@@ -487,16 +758,24 @@ impl KirillifyApp {
             return;
         };
         let sidelen = self.resolution;
+        let reference_transformed =
+            self.ref_transformed
+                .get(reference.id, &reference.img, self.ref_transform);
+        let background_transformed =
+            self.bg_transformed
+                .get(background.id, &background.img, self.bg_transform);
         let input = JobInput {
             reference_id: reference.id,
-            reference: Arc::clone(&reference.img),
-            background: Arc::clone(&background.img),
+            reference_transform: self.ref_transform.to_bits(),
+            reference: reference_transformed,
+            background: background_transformed,
             target_crop: self.ref_crop,
             source_crop: self.bg_crop,
             sidelen,
             proximity_importance: effective_proximity(self.proximity, sidelen),
             algorithm: self.algorithm,
             focus_subject: self.focus_subject,
+            variant: self.variant,
         };
 
         let (tx, rx) = mpsc::sync_channel::<ProgressMsg>(4);
@@ -730,8 +1009,12 @@ impl KirillifyApp {
         let Some(preset) = self.last_good.as_ref().map(|g| g.preset.clone()) else {
             return;
         };
+        let size = match kind {
+            ExportKind::Gif => self.gif_size,
+            ExportKind::Mp4 => self.mp4_size,
+        };
         let speed = self.playback_speed;
-        let encoder = match ExportEncoder::new(kind, &self.gpu.colors, speed) {
+        let encoder = match ExportEncoder::new(kind, &self.gpu.colors, speed, size) {
             Ok(enc) => enc,
             Err(err) => {
                 self.export_modal = Some(ExportModal::Error(err));
@@ -751,6 +1034,7 @@ impl KirillifyApp {
         self.preview.playing = false;
         self.export = Some(ExportState {
             kind,
+            size,
             path,
             encoder,
             speed,
@@ -761,7 +1045,7 @@ impl KirillifyApp {
             total_steps: 0,
             estimated_frames,
         });
-        self.resize_canvas(device, (kind.resolution(), kind.resolution()));
+        self.resize_canvas(device, (size, size));
         self.gpu.change_sim(device, queue, preset);
     }
 
@@ -906,22 +1190,30 @@ impl KirillifyApp {
     }
 
     // -----------------------------------------------------------------------
-    // UI panels
+    // Top bar
     // -----------------------------------------------------------------------
 
     fn top_bar_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         let exporting = self.export.is_some();
+        let both_loaded = self.both_images_loaded();
+
         egui::TopBottomPanel::top("top_bar")
             .frame(
                 egui::Frame::new()
                     .fill(PANEL_BG)
-                    .inner_margin(egui::Margin::symmetric(14, 9)),
+                    .inner_margin(egui::Margin::symmetric(18, 11)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(bold(21.0, "kirillify").color(ACCENT));
-                    ui.separator();
+
+                    // Wordmark
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        ui.label(bold(20.0, "kirillify").color(TEXT));
+                        ui.label(bold(20.0, ".").color(ACCENT));
+                    });
+                    ui.add_space(10.0);
 
                     if ui
                         .add_enabled(!exporting, egui::Button::new("Загрузить референс"))
@@ -940,170 +1232,209 @@ impl KirillifyApp {
                         actions.push(UiAction::PickBackground);
                     }
 
-                    if !self.both_images_loaded() {
+                    if !both_loaded {
                         return;
                     }
-                    ui.separator();
 
-                    let anim_ready = self.last_good.is_some()
-                        && self.preview_image.is_none()
-                        && self.job.is_none()
-                        && !exporting;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let export_ready = self.last_good.is_some()
+                            && self.preview_image.is_none()
+                            && self.job.is_none()
+                            && !self.paused
+                            && !exporting;
 
-                    let play_label = if self.preview.playing {
-                        "Пауза"
-                    } else {
-                        "Играть"
-                    };
-                    if ui
-                        .add_enabled(anim_ready, egui::Button::new(play_label))
-                        .on_hover_text("Запустить или остановить предпросмотр")
-                        .clicked()
-                    {
-                        actions.push(UiAction::TogglePlay);
-                    }
-                    if ui
-                        .add_enabled(anim_ready, egui::Button::new("Заново"))
-                        .on_hover_text("Проиграть превращение с начала")
-                        .clicked()
-                    {
-                        actions.push(UiAction::RestartPreview);
-                    }
-                    let loop_changed = ui
-                        .add_enabled(anim_ready, egui::Checkbox::new(&mut self.looping, "повтор"))
-                        .on_hover_text("Повторять предпросмотр по кругу")
-                        .changed();
-                    if loop_changed && self.looping && self.preview.finished {
-                        self.preview.hold_time = 0.0;
-                        self.preview.playing = true;
-                    }
+                        if ui
+                            .add_enabled(export_ready, egui::Button::new("Экспорт MP4"))
+                            .on_hover_text(format!(
+                                "Сохранить видео MP4 ({}×{}, H.264)",
+                                self.mp4_size, self.mp4_size
+                            ))
+                            .on_disabled_hover_text("Дождитесь окончания расчёта")
+                            .clicked()
+                        {
+                            actions.push(UiAction::StartExport(ExportKind::Mp4));
+                        }
 
-                    ui.separator();
-                    ui.label(RichText::new("скорость").color(TEXT_DIM));
-                    ui.add_enabled_ui(anim_ready, |ui| {
-                        ui.spacing_mut().slider_width = 110.0;
-                        ui.add(
-                            egui::Slider::new(&mut self.playback_speed, 0.25..=4.0)
-                                .logarithmic(true)
-                                .show_value(false),
-                        )
-                        .on_hover_text("Скорость предпросмотра и экспорта");
+                        let gif_resp =
+                            accent_button(ui, "Экспорт GIF", egui::vec2(0.0, 0.0), export_ready)
+                                .on_hover_text(format!(
+                                    "Сохранить анимацию в GIF ({}×{})",
+                                    self.gif_size, self.gif_size
+                                ))
+                                .on_disabled_hover_text("Дождитесь окончания расчёта");
+                        if gif_resp.clicked() {
+                            actions.push(UiAction::StartExport(ExportKind::Gif));
+                        }
                     });
-                    ui.label(format!("{:.2}×", self.playback_speed));
-
-                    ui.separator();
-                    let export_ready = self.last_good.is_some()
-                        && self.preview_image.is_none()
-                        && self.job.is_none()
-                        && !self.paused
-                        && !exporting;
-                    if ui
-                        .add_enabled(export_ready, egui::Button::new(bold(15.0, "Экспорт GIF")))
-                        .on_hover_text("Сохранить анимацию в GIF (360×360)")
-                        .on_disabled_hover_text("Дождитесь окончания расчёта")
-                        .clicked()
-                    {
-                        actions.push(UiAction::StartExport(ExportKind::Gif));
-                    }
-                    if ui
-                        .add_enabled(export_ready, egui::Button::new(bold(15.0, "Экспорт MP4")))
-                        .on_hover_text("Сохранить видео в MP4 (720×720, H.264)")
-                        .on_disabled_hover_text("Дождитесь окончания расчёта")
-                        .clicked()
-                    {
-                        actions.push(UiAction::StartExport(ExportKind::Mp4));
-                    }
                 });
             });
     }
 
+    // -----------------------------------------------------------------------
+    // Sidebar
+    // -----------------------------------------------------------------------
+
     #[allow(clippy::too_many_arguments)]
-    fn crop_section(
+    fn crop_card(
         ui: &mut egui::Ui,
-        title: &str,
         tex_name: &str,
+        title: &str,
         image: &LoadedImage,
-        builtin_names: &[String],
+        builtins: &[BuiltinEntry],
+        transformed: &Arc<RgbImage>,
         crop: &mut CropScale,
+        transform: &mut ImageTransform,
         cache: &mut CropPreviewCache,
         actions: &mut Vec<UiAction>,
-        make_action: impl Fn(usize) -> UiAction,
+        slot: Slot,
     ) -> bool {
         let mut changed = false;
+        let preview_size = 152u32;
+        let tex = crop_preview_texture(
+            ui.ctx(),
+            tex_name,
+            image.id,
+            transform.to_bits(),
+            transformed,
+            *crop,
+            preview_size,
+            cache,
+        );
 
-        ui.horizontal(|ui| {
-            ui.label(bold(13.0, title).color(TEXT_DIM));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let selected = match image.builtin {
-                    Some(name) => format!("встроенный: {name}"),
-                    None => "встроенный".to_owned(),
-                };
-                egui::ComboBox::from_id_salt(format!("{tex_name}_builtin_combo"))
-                    .width(150.0)
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for (i, name) in builtin_names.iter().enumerate() {
-                            if ui.button(name).clicked() {
-                                actions.push(make_action(i));
-                                ui.close();
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Выбрать картинку из папки pics");
-            });
-        });
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let tex = crop_preview_texture(ui.ctx(), tex_name, image, *crop, 112, cache);
-            ui.add(
-                egui::Image::new((tex.id(), egui::vec2(112.0, 112.0)))
-                    .corner_radius(12.0)
-                    .fit_to_exact_size(egui::vec2(112.0, 112.0)),
-            );
-
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.vertical(|ui| {
-                ui.add_space(2.0);
-                ui.label(bold(14.5, assets::truncate_name(&image.name, 20)))
-                    .on_hover_text(&image.name);
-                ui.add_space(2.0);
-                let mut reset = false;
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut crop.scale, 1.0..=5.0)
-                            .show_value(false)
-                            .text("масштаб"),
-                    )
-                    .on_hover_text("Приблизить или отдалить кадр")
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut crop.x, -1.0..=1.0)
-                            .show_value(false)
-                            .text("сдвиг X"),
-                    )
-                    .on_hover_text("Сдвинуть кадр по горизонтали")
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut crop.y, -1.0..=1.0)
-                            .show_value(false)
-                            .text("сдвиг Y"),
-                    )
-                    .on_hover_text("Сдвинуть кадр по вертикали")
-                    .changed();
+                // Header: title + reset + built-in picker
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!crop.is_identity(), egui::Button::new("Сбросить обрезку"))
-                        .clicked()
-                    {
-                        reset = true;
-                    }
-                    if reset {
-                        crop.reset();
-                        changed = true;
-                    }
+                    ui.label(bold(15.0, title).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let selected = match image.builtin {
+                            Some(name) => format!("встроенный: {name}"),
+                            None => "из галереи".to_owned(),
+                        };
+                        egui::ComboBox::from_id_salt(format!("{tex_name}_builtin_combo"))
+                            .width(142.0)
+                            .selected_text(RichText::new(selected).size(13.0))
+                            .show_ui(ui, |ui| {
+                                for (i, entry) in builtins.iter().enumerate() {
+                                    if ui.button(entry.name).clicked() {
+                                        actions.push(match slot {
+                                            Slot::Reference => UiAction::UseBuiltinReference(i),
+                                            Slot::Background => UiAction::UseBuiltinBackground(i),
+                                        });
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        let can_reset = !crop.is_identity() || !transform.is_identity();
+                        let reset = ui.add_enabled(
+                            can_reset,
+                            egui::Button::new(RichText::new("Сбросить").size(12.5)).frame(false),
+                        );
+                        if reset
+                            .on_hover_text(
+                                "Вернуть исходный кадр: сбросить обрезку, поворот и отражение",
+                            )
+                            .clicked()
+                        {
+                            crop.reset();
+                            *transform = ImageTransform::identity();
+                            changed = true;
+                        }
+                    });
+                });
+
+                ui.add_space(2.0);
+
+                // Preview + crop sliders
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.add(
+                        egui::Image::new((tex.id(), egui::vec2(152.0, 152.0)))
+                            .corner_radius(12.0)
+                            .fit_to_exact_size(egui::vec2(152.0, 152.0)),
+                    );
+                    ui.vertical(|ui| {
+                        ui.add_space(2.0);
+                        ui.label(bold(14.5, assets::truncate_name(&image.name, 22)).color(TEXT))
+                            .on_hover_text(&image.name);
+                        ui.add_space(4.0);
+                        ui.scope(|ui| {
+                            style_slider(ui);
+                            ui.spacing_mut().slider_width = 88.0;
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut crop.scale, 1.0..=5.0)
+                                        .show_value(false)
+                                        .text("масштаб"),
+                                )
+                                .on_hover_text("Приблизить или отдалить кадр")
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut crop.x, -1.0..=1.0)
+                                        .show_value(false)
+                                        .text("сдвиг X"),
+                                )
+                                .on_hover_text("Сдвинуть кадр по горизонтали")
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut crop.y, -1.0..=1.0)
+                                        .show_value(false)
+                                        .text("сдвиг Y"),
+                                )
+                                .on_hover_text("Сдвинуть кадр по вертикали")
+                                .changed();
+                        });
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                // Rotation and mirroring
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Влево").size(13.0)))
+                            .on_hover_text("Повернуть на 90° против часовой")
+                            .clicked()
+                        {
+                            transform.rotate_left();
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(RichText::new("Вправо").size(13.0)))
+                            .on_hover_text("Повернуть на 90° по часовой")
+                            .clicked()
+                        {
+                            transform.rotate_right();
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(RichText::new("Отразить гор.").size(13.0)))
+                            .on_hover_text("Отразить зеркально по горизонтали")
+                            .clicked()
+                        {
+                            transform.flip_horizontal();
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(
+                                RichText::new("Отразить верт.").size(13.0),
+                            ))
+                            .on_hover_text("Отразить зеркально по вертикали")
+                            .clicked()
+                        {
+                            transform.flip_vertical();
+                            changed = true;
+                        }
+                    });
                 });
             });
         });
@@ -1111,397 +1442,610 @@ impl KirillifyApp {
         changed
     }
 
+    /// Settings card. Returns `(needs_recompute, animation_changed)`.
+    fn settings_card(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        let mut changed = false;
+        let mut anim_changed = false;
+
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(bold(15.0, "Настройки").color(TEXT));
+                ui.add_space(2.0);
+
+                // Resolution
+                setting_header(
+                    ui,
+                    "Разрешение",
+                    &format!("{}×{}", self.resolution, self.resolution),
+                );
+                let grid_range = if self.algorithm == Algorithm::Optimal {
+                    MIN_OPTIMAL_GRID..=MAX_OPTIMAL_GRID
+                } else {
+                    MIN_GRID..=MAX_GRID
+                };
+                changed |= ui
+                    .scope(|ui| {
+                        style_slider(ui);
+                        ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(40.0);
+                        ui.add(
+                            egui::Slider::new(&mut self.resolution, grid_range)
+                                .step_by(16.0)
+                                .show_value(false),
+                        )
+                    })
+                    .inner
+                    .on_hover_text(
+                        "Сколько ячеек по стороне у картинки. 128–256 хватает для большинства фото; 512–1024 — для крупного экспорта.",
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let presets: &[u32] = if self.algorithm == Algorithm::Optimal {
+                        &[32, 40, 48, 56, 64]
+                    } else {
+                        &[128, 256, 512, 1024]
+                    };
+                    for &preset in presets {
+                        let selected = self.resolution == preset;
+                        if chip_button(ui, &preset.to_string(), selected).clicked() && !selected {
+                            self.resolution = preset;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.label(faint(
+                    11.5,
+                    "128–256 хватает для большинства фото; 512–1024 — для крупного экспорта.",
+                ));
+
+                ui.add_space(2.0);
+
+                // Background preservation
+                setting_header(ui, "Сохранение фона", &self.proximity.to_string());
+                changed |= full_slider_i64(
+                    ui,
+                    &mut self.proximity,
+                    MIN_PROXIMITY..=MAX_PROXIMITY,
+                    1.0,
+                );
+                ui.label(faint(
+                    11.5,
+                    "Больше — фон спокойнее и ближе к исходному. Меньше — сильнее сходство с референсом.",
+                ));
+
+                ui.add_space(2.0);
+
+                // Algorithm
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Алгоритм").size(13.5).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let before = self.algorithm;
+                        egui::ComboBox::from_id_salt("algorithm_combo")
+                            .width(142.0)
+                            .selected_text(RichText::new(self.algorithm.label()).size(13.0))
+                            .show_ui(ui, |ui| {
+                                if ui.button("быстрый").clicked() {
+                                    self.algorithm = Algorithm::Genetic;
+                                    ui.close();
+                                }
+                                if ui.button("оптимальный").clicked() {
+                                    self.algorithm = Algorithm::Optimal;
+                                    ui.close();
+                                }
+                            });
+                        if before != self.algorithm {
+                            if self.algorithm == Algorithm::Optimal {
+                                self.resolution = MAX_OPTIMAL_GRID;
+                            }
+                            changed = true;
+                        }
+                    });
+                });
+                if self.algorithm == Algorithm::Optimal {
+                    ui.label(
+                        RichText::new(
+                            "Оптимальный алгоритм считает до 64×64 и на максимуме занимает около 30 секунд.",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(240, 160, 96)),
+                    );
+                }
+
+                ui.add_space(2.0);
+
+                // Subject focus
+                let focus_changed = ui
+                    .checkbox(&mut self.focus_subject, "Только лицо и тело")
+                    .on_hover_text(
+                        "Нейросеть находит главный объект на референсе (обычно человека) и переносит только его: фон референса не воспроизводится.",
+                    )
+                    .changed();
+                if focus_changed {
+                    changed = true;
+                }
+                ui.label(faint(
+                    11.5,
+                    if self.focus_subject {
+                        "Нейросеть выделяет на референсе главный объект — обычно человека."
+                    } else {
+                        "Переносится весь референс целиком, включая его фон."
+                    },
+                ));
+
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add(egui::Button::new("Другой вариант"))
+                        .on_hover_text(
+                            "Перемешать иначе: тот же референс и фон, но другая раскладка пикселей",
+                        )
+                        .clicked()
+                    {
+                        self.variant = self.variant.wrapping_add(1);
+                        changed = true;
+                    }
+                    ui.label(faint(11.5, "другая раскладка пикселей"));
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Animation physics
+                ui.label(bold(13.0, "Анимация").color(TEXT_DIM));
+                ui.add_space(2.0);
+                let dst_force = self.gpu.anim.dst_force;
+                let cohesion = self.gpu.anim.cohesion;
+                setting_header(
+                    ui,
+                    "Темп перестроения",
+                    &format!("{:.2}×", dst_force / 0.13),
+                );
+                let dst_changed = full_slider_f32(ui, &mut self.gpu.anim.dst_force, 0.06..=0.30, 0.005);
+                ui.label(faint(
+                    11.5,
+                    "Как быстро пиксели разгоняются к своим местам. На результат не влияет.",
+                ));
+                ui.add_space(2.0);
+                setting_header(ui, "Сплочённость", &format!("{cohesion:.1}"));
+                let coh_changed = full_slider_f32(ui, &mut self.gpu.anim.cohesion, 0.0..=1.6, 0.05);
+                if dst_changed || coh_changed {
+                    anim_changed = true;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Export preferences
+                ui.label(bold(13.0, "Экспорт").color(TEXT_DIM));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new("GIF").size(13.5).color(TEXT));
+                    egui::ComboBox::from_id_salt("gif_size_combo")
+                        .width(104.0)
+                        .selected_text(
+                            RichText::new(format!("{}×{}", self.gif_size, self.gif_size))
+                                .size(13.0),
+                        )
+                        .show_ui(ui, |ui| {
+                            for &size in &GIF_SIZE_OPTIONS {
+                                if ui.button(format!("{size}×{size}")).clicked() {
+                                    self.gif_size = size;
+                                    ui.close();
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("MP4").size(13.5).color(TEXT));
+                    egui::ComboBox::from_id_salt("mp4_size_combo")
+                        .width(104.0)
+                        .selected_text(
+                            RichText::new(format!("{}×{}", self.mp4_size, self.mp4_size))
+                                .size(13.0),
+                        )
+                        .show_ui(ui, |ui| {
+                            for &size in &MP4_SIZE_OPTIONS {
+                                if ui.button(format!("{size}×{size}")).clicked() {
+                                    self.mp4_size = size;
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+                ui.label(faint(
+                    11.5,
+                    "Экспорт идёт с той же скоростью, что выбрана в предпросмотре.",
+                ));
+            });
+        });
+
+        (changed, anim_changed)
+    }
+
     fn side_panel_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>, now: f64) {
         let exporting = self.export.is_some();
         let mut changed = false;
+        let mut anim_changed = false;
 
-        egui::SidePanel::left("settings_panel")
+        egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(352.0)
+            .exact_width(SIDEBAR_WIDTH)
             .frame(
                 egui::Frame::new()
                     .fill(PANEL_BG)
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
+                    .inner_margin(egui::Margin::symmetric(14, 14)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!exporting, |ui| {
-                            let (Some(reference), Some(background)) =
-                                (self.reference.as_ref(), self.background.as_ref())
-                            else {
-                                return;
-                            };
+                            ui.spacing_mut().item_spacing.y = 10.0;
 
-                            let ref_builtin_names: Vec<String> = self
-                                .builtin_refs
-                                .iter()
-                                .map(|e| e.name.to_owned())
-                                .collect();
-                            changed |= Self::crop_section(
-                                ui,
-                                "РЕФЕРЕНС",
-                                "ref",
-                                reference,
-                                &ref_builtin_names,
-                                &mut self.ref_crop,
-                                &mut self.ref_preview,
-                                actions,
-                                UiAction::UseBuiltinReference,
-                            );
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            let bg_builtin_names: Vec<String> = self
-                                .builtin_bgs
-                                .iter()
-                                .map(|e| e.name.to_owned())
-                                .collect();
-                            changed |= Self::crop_section(
-                                ui,
-                                "ФОН",
-                                "bg",
-                                background,
-                                &bg_builtin_names,
-                                &mut self.bg_crop,
-                                &mut self.bg_preview,
-                                actions,
-                                UiAction::UseBuiltinBackground,
-                            );
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            ui.label(bold(13.0, "НАСТРОЙКИ").color(TEXT_DIM));
-                            ui.add_space(2.0);
-                            let grid_range = if self.algorithm == Algorithm::Optimal {
-                                MIN_OPTIMAL_GRID..=MAX_OPTIMAL_GRID
-                            } else {
-                                MIN_GRID..=MAX_GRID
-                            };
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.resolution, grid_range)
-                                        .step_by(8.0)
-                                        .text("разрешение"),
-                                )
-                                .on_hover_text(
-                                    "Сколько ячеек по стороне у картинки. Больше — детальнее и медленнее.",
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.proximity,
-                                        MIN_PROXIMITY..=MAX_PROXIMITY,
-                                    )
-                                    .text("сохранение фона"),
-                                )
-                                .on_hover_text(
-                                    "Насколько далеко могут разлетаться пиксели. Больше — движение компактнее, картинка мягче и ближе к исходному фону. Меньше — пиксели подбираются в первую очередь по цвету, сходство с референсом сильнее.",
-                                )
-                                .changed();
-
-                            ui.horizontal(|ui| {
-                                ui.label("алгоритм");
-                                let before = self.algorithm;
-                                egui::ComboBox::from_id_salt("algorithm_combo")
-                                    .width(150.0)
-                                    .selected_text(self.algorithm.label())
-                                    .show_ui(ui, |ui| {
-                                        if ui.button("быстрый").clicked() {
-                                            self.algorithm = Algorithm::Genetic;
-                                            ui.close();
-                                        }
-                                        if ui.button("оптимальный").clicked() {
-                                            self.algorithm = Algorithm::Optimal;
-                                            ui.close();
-                                        }
-                                    });
-                                if before != self.algorithm {
-                                    if self.algorithm == Algorithm::Optimal {
-                                        self.resolution = MAX_OPTIMAL_GRID;
-                                    }
-                                    changed = true;
-                                }
-                            });
-                            ui.label(
-                                RichText::new(
-                                    "Быстрый ищет удачное расположение пикселей перестановками, оптимальный — точный, но медленный.",
-                                )
-                                .size(12.0)
-                                .color(TEXT_DIM),
-                            );
-                            if self.algorithm == Algorithm::Optimal {
-                                ui.label(
-                                    RichText::new(
-                                        "Оптимальный алгоритм работает до 64×64; на максимуме расчёт может занять примерно полминуты.",
-                                    )
-                                    .size(12.5)
-                                    .color(Color32::from_rgb(255, 190, 90)),
+                            if let Some(reference) = self.reference.as_ref() {
+                                let ref_t = self.ref_transformed.get(
+                                    reference.id,
+                                    &reference.img,
+                                    self.ref_transform,
+                                );
+                                changed |= Self::crop_card(
+                                    ui,
+                                    "ref",
+                                    "Референс",
+                                    reference,
+                                    &self.builtin_refs,
+                                    &ref_t,
+                                    &mut self.ref_crop,
+                                    &mut self.ref_transform,
+                                    &mut self.ref_preview,
+                                    actions,
+                                    Slot::Reference,
                                 );
                             }
 
-                            ui.add_space(2.0);
-                            let focus_changed = ui
-                                .checkbox(&mut self.focus_subject, "только лицо и тело")
-                                .on_hover_text(
-                                    "Нейросеть находит главный объект на референсе (обычно человека) и переносит только его: фон референса не воспроизводится. Выключи, чтобы превращать картинку в референс целиком.",
-                                )
-                                .changed();
-                            if focus_changed {
-                                changed = true;
-                            }
-                            ui.label(
-                                RichText::new(if self.focus_subject {
-                                    "На референсе выделяется главный объект — обычно это человек. Остальное остаётся от фона."
-                                } else {
-                                    "Переносится весь референс целиком, включая его фон."
-                                })
-                                .size(12.0)
-                                .color(TEXT_DIM),
-                            );
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(2.0);
-
-                            let tex = overlap_texture(
-                                ui.ctx(),
-                                &mut self.overlap_preview,
-                                reference,
-                                self.ref_crop,
-                                background,
-                                self.bg_crop,
-                            );
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::Image::new((tex.id(), egui::vec2(88.0, 88.0)))
-                                        .corner_radius(10.0)
-                                        .fit_to_exact_size(egui::vec2(88.0, 88.0)),
+                            if let Some(background) = self.background.as_ref() {
+                                let bg_t = self.bg_transformed.get(
+                                    background.id,
+                                    &background.img,
+                                    self.bg_transform,
                                 );
-                                ui.vertical(|ui| {
-                                    ui.add_space(4.0);
-                                    ui.label(bold(13.0, "СОВМЕЩЕНИЕ 50/50").color(TEXT_DIM));
-                                    ui.label(
-                                        RichText::new(
-                                            "Смесь референса и фона. Если на фото лица — совмести глаза, чтобы обрезка получилась удачной.",
-                                        )
-                                        .size(12.5)
-                                        .color(TEXT_DIM),
-                                    );
-                                });
-                            });
+                                changed |= Self::crop_card(
+                                    ui,
+                                    "bg",
+                                    "Фон",
+                                    background,
+                                    &self.builtin_bgs,
+                                    &bg_t,
+                                    &mut self.bg_crop,
+                                    &mut self.bg_transform,
+                                    &mut self.bg_preview,
+                                    actions,
+                                    Slot::Background,
+                                );
+                            }
+
+                            let (settings_changed, physics_changed) = self.settings_card(ui);
+                            changed |= settings_changed;
+                            anim_changed |= physics_changed;
                         });
                     });
             });
 
+        if anim_changed {
+            let anim = self.gpu.anim;
+            self.gpu.set_dynamics(anim);
+        }
         if changed {
             self.on_settings_edited(now, false);
         }
     }
 
-    fn onboarding_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        role: Role,
-        card_width: f32,
-        actions: &mut Vec<UiAction>,
-    ) {
-        egui::Frame::new()
-            .fill(CARD_BG)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(18.0)
-            .inner_margin(egui::Margin::same(16))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                ui.set_width(card_width - 32.0);
+    // -----------------------------------------------------------------------
+    // Central canvas
+    // -----------------------------------------------------------------------
 
-                let (title, subtitle, button_text, action) = match role {
-                    Role::Reference => (
-                        "Референс",
-                        "На кого превращаем. Лучше всего подойдут портреты, где хорошо видно лицо.",
-                        "Загрузить референс",
-                        UiAction::PickReference,
-                    ),
-                    Role::Background => (
-                        "Фон",
-                        "Картинка, из пикселей которой соберём референс. Чем контрастнее и цветастее — тем интереснее.",
-                        "Загрузить фон",
-                        UiAction::PickBackground,
-                    ),
-                };
+    fn result_canvas_ui(&mut self, ui: &mut egui::Ui, side: f32) {
+        let algo_mode = self.job.is_some() || self.preview_image.is_some();
+        let anim_mode = self.last_good.is_some() && !algo_mode;
+        // While waiting for the first intermediate image there is nothing to
+        // show yet, so use the placeholder instead of the fresh black texture.
+        let waiting_for_preview = self.job.is_some() && self.preview_image.is_none();
+        let show_tex = self.egui_tex_id.is_some()
+            && !waiting_for_preview
+            && (self.preview_image.is_some() || anim_mode);
 
-                ui.label(bold(20.0, title));
-                ui.label(RichText::new(subtitle).color(TEXT_DIM).size(13.5));
-                ui.add_space(8.0);
-
-                let loaded = match role {
-                    Role::Reference => self.reference.as_ref(),
-                    Role::Background => self.background.as_ref(),
-                };
-
-                if let Some(image) = loaded {
-                    let tex = match role {
-                        Role::Reference => crop_preview_texture(
-                            ui.ctx(),
-                            "ref_card",
-                            image,
-                            self.ref_crop,
-                            104,
-                            &mut self.ref_preview,
-                        ),
-                        Role::Background => crop_preview_texture(
-                            ui.ctx(),
-                            "bg_card",
-                            image,
-                            self.bg_crop,
-                            104,
-                            &mut self.bg_preview,
-                        ),
-                    };
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Image::new((tex.id(), egui::vec2(104.0, 104.0)))
-                                .corner_radius(12.0)
-                                .fit_to_exact_size(egui::vec2(104.0, 104.0)),
-                        );
-                        ui.vertical(|ui| {
-                            ui.add_space(6.0);
-                            ui.label(bold(15.0, assets::truncate_name(&image.name, 22)));
-                            ui.label(RichText::new("выбрано — можно заменить").color(ACCENT).size(13.0));
-                        });
-                    });
+        if show_tex {
+            let id = self.egui_tex_id.expect("texture is registered");
+            let resp = ui.add(
+                egui::Image::new((id, egui::vec2(side, side)))
+                    .corner_radius(18.0)
+                    .fit_to_exact_size(egui::vec2(side, side)),
+            );
+            ui.painter().rect_stroke(
+                resp.rect,
+                18.0,
+                Stroke::new(1.0_f32, BORDER),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 18.0, CARD_BG);
+            painter.rect_stroke(
+                rect,
+                18.0,
+                Stroke::new(1.0_f32, BORDER),
+                egui::StrokeKind::Inside,
+            );
+            if self.paused && self.last_good.is_none() && self.job.is_none() {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Расчёт отменён",
+                    FontId::new(19.0, FontFamily::Proportional),
+                    TEXT_DIM,
+                );
+            } else {
+                let time = ui.input(|i| i.time) as f32;
+                paint_spinner(
+                    &painter,
+                    rect.center() - egui::vec2(0.0, 18.0),
+                    14.0,
+                    time,
+                    ACCENT,
+                );
+                let label = if self.last_good.is_some() {
+                    "Пересчитываем…"
                 } else {
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 104.0),
-                        egui::Sense::hover(),
-                    );
-                    let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, 12.0, Color32::from_rgb(17, 17, 23));
-                    painter.rect_stroke(
-                        rect,
-                        12.0,
-                        Stroke::new(1.0_f32, BORDER),
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "пока ничего не выбрано",
-                        FontId::new(14.0, FontFamily::Proportional),
-                        TEXT_DIM,
-                    );
-                }
-
-                ui.add_space(8.0);
-                let btn = egui::Button::new(bold(15.5, button_text))
-                    .fill(ACCENT_DIM)
-                    .stroke(Stroke::new(1.0_f32, ACCENT))
-                    .min_size(egui::vec2(ui.available_width(), 36.0));
-                if ui.add(btn).clicked() {
-                    actions.push(action);
-                }
-
-                ui.add_space(10.0);
-                ui.label(RichText::new("или выбери встроенный:").color(TEXT_DIM).size(12.5));
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    let is_reference = matches!(role, Role::Reference);
-                    let builtins = if is_reference {
-                        &self.builtin_refs
-                    } else {
-                        &self.builtin_bgs
-                    };
-                    let selected_builtin = if is_reference {
-                        self.reference.as_ref().and_then(|i| i.builtin)
-                    } else {
-                        self.background.as_ref().and_then(|i| i.builtin)
-                    };
-                    for (i, entry) in builtins.iter().enumerate() {
-                        let selected = selected_builtin == Some(entry.name);
-                        let resp = ui
-                            .add(
-                                egui::Image::new(&entry.thumb)
-                                    .fit_to_exact_size(egui::vec2(58.0, 58.0))
-                                    .corner_radius(9.0)
-                                    .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text(entry.name);
-                        if selected {
-                            ui.painter().rect_stroke(
-                                resp.rect.expand(2.0),
-                                10.0,
-                                Stroke::new(2.0_f32, ACCENT),
-                                egui::StrokeKind::Outside,
-                            );
-                        }
-                        if resp.clicked() {
-                            actions.push(if is_reference {
-                                UiAction::UseBuiltinReference(i)
-                            } else {
-                                UiAction::UseBuiltinBackground(i)
-                            });
-                        }
-                    }
-                });
-                });
-            });
+                    "Вычисляем…"
+                };
+                painter.text(
+                    rect.center() + egui::vec2(0.0, 22.0),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::new(17.0, FontFamily::Proportional),
+                    TEXT_DIM,
+                );
+            }
+        }
     }
 
-    fn onboarding_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
-        let avail = ui.available_size();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                    ui.add_space((avail.y * 0.03).clamp(6.0, 36.0));
-                    ui.label(
-                        bold(30.0, "Преврати любую картинку в Кирилла")
-                            .color(Color32::from_rgb(240, 240, 248)),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(
-                            "Загрузи референс и фон — алгоритм запустится сам, как только будут готовы обе фотографии.",
-                        )
-                        .color(TEXT_DIM)
-                        .size(15.5),
-                    );
-                    ui.add_space(20.0);
+    fn overlap_canvas_ui(&mut self, ui: &mut egui::Ui, side: f32) {
+        let (Some(reference), Some(background)) =
+            (self.reference.as_ref(), self.background.as_ref())
+        else {
+            return;
+        };
+        let ref_id = reference.id;
+        let bg_id = background.id;
+        let ref_t = self
+            .ref_transformed
+            .get(ref_id, &reference.img, self.ref_transform);
+        let bg_t = self
+            .bg_transformed
+            .get(bg_id, &background.img, self.bg_transform);
+        let blend_permille = (self.overlap_blend.clamp(0.0, 1.0) * 1000.0).round() as u16;
+        let tex = overlap_texture(
+            ui.ctx(),
+            &mut self.overlap_preview,
+            &ref_t,
+            ref_id,
+            self.ref_transform.to_bits(),
+            self.ref_crop,
+            &bg_t,
+            bg_id,
+            self.bg_transform.to_bits(),
+            self.bg_crop,
+            blend_permille,
+        );
+        let resp = ui.add(
+            egui::Image::new((tex.id(), egui::vec2(side, side)))
+                .corner_radius(18.0)
+                .fit_to_exact_size(egui::vec2(side, side)),
+        );
+        ui.painter().rect_stroke(
+            resp.rect,
+            18.0,
+            Stroke::new(1.0_f32, BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
 
-                    let wide = avail.x >= 780.0;
-                    let card_w = if wide {
-                        ((avail.x - 44.0) / 2.0).clamp(330.0, 440.0)
-                    } else {
-                        (avail.x - 8.0).clamp(280.0, 520.0)
-                    };
-                    if wide {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 18.0;
-                            self.onboarding_card(ui, Role::Reference, card_w, actions);
-                            self.onboarding_card(ui, Role::Background, card_w, actions);
-                        });
-                    } else {
-                        self.onboarding_card(ui, Role::Reference, card_w, actions);
-                        ui.add_space(14.0);
-                        self.onboarding_card(ui, Role::Background, card_w, actions);
+    fn canvas_strip_ui(&mut self, ui: &mut egui::Ui, side: f32, actions: &mut Vec<UiAction>) {
+        let ref_name = self
+            .reference
+            .as_ref()
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let bg_name = self
+            .background
+            .as_ref()
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+
+        // ----- Row 1: controls for the active view -------------------------
+        match self.view_mode {
+            ViewMode::Overlap => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.label(RichText::new("Смешивание").size(13.5).color(TEXT_DIM));
+                    let slider_w = (side - 310.0).clamp(120.0, 300.0);
+                    ui.scope(|ui| {
+                        style_slider(ui);
+                        ui.spacing_mut().slider_width = slider_w;
+                        ui.add(
+                            egui::Slider::new(&mut self.overlap_blend, 0.0..=1.0).show_value(false),
+                        )
+                        .on_hover_text("0% — только фон, 100% — только референс");
+                    });
+                    ui.label(
+                        RichText::new(format!("{:.0}%", self.overlap_blend * 100.0))
+                            .size(13.5)
+                            .color(TEXT)
+                            .family(FontFamily::Monospace),
+                    );
+                    let is_half = (self.overlap_blend - 0.5).abs() < 0.01;
+                    if ui
+                        .add_enabled(!is_half, egui::Button::new("50 / 50"))
+                        .on_hover_text("Вернуть равное смешение")
+                        .clicked()
+                    {
+                        self.overlap_blend = 0.5;
                     }
-                    ui.add_space(16.0);
+                    if self.job.is_some() && ui.available_width() > 90.0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(faint(12.5, "идёт расчёт…"));
+                        });
+                    }
                 });
+            }
+            ViewMode::Result => {
+                if self.job.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let progress = if self.last_progress <= 0.0 {
+                            0.02
+                        } else {
+                            self.last_progress.clamp(0.0, 1.0)
+                        };
+                        paint_bar(ui, (side - 118.0).max(120.0), 8.0, progress);
+                        ui.label(
+                            RichText::new(format!("{:.0}%", progress * 100.0))
+                                .size(13.5)
+                                .color(TEXT)
+                                .family(FontFamily::Monospace),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .button("Отменить")
+                                .on_hover_text(
+                                    "Остановить расчёт и вернуться к предыдущему результату",
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::CancelJob);
+                            }
+                        });
+                    });
+                } else if self.paused && self.last_good.is_none() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.button("Запустить снова").clicked() {
+                            actions.push(UiAction::ResumeJob);
+                        }
+                        ui.label(dim(
+                            13.0,
+                            "Расчёт остановлен — измени настройки или запусти ещё раз.",
+                        ));
+                    });
+                } else if self.last_good.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let play_label = if self.preview.playing {
+                            "Пауза"
+                        } else {
+                            "Играть"
+                        };
+                        if ui
+                            .add(egui::Button::new(play_label).min_size(egui::vec2(84.0, 28.0)))
+                            .on_hover_text("Запустить или остановить предпросмотр")
+                            .clicked()
+                        {
+                            actions.push(UiAction::TogglePlay);
+                        }
+                        if ui
+                            .add(egui::Button::new("Заново").min_size(egui::vec2(76.0, 28.0)))
+                            .on_hover_text("Проиграть превращение с начала")
+                            .clicked()
+                        {
+                            actions.push(UiAction::RestartPreview);
+                        }
+                        let loop_changed = ui
+                            .checkbox(&mut self.looping, "повтор")
+                            .on_hover_text("Повторять предпросмотр по кругу")
+                            .changed();
+                        if loop_changed && self.looping && self.preview.finished {
+                            self.preview.hold_time = 0.0;
+                            self.preview.playing = true;
+                        }
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Скорость").size(13.0).color(TEXT_DIM));
+                        ui.scope(|ui| {
+                            style_slider(ui);
+                            ui.spacing_mut().slider_width = 92.0;
+                            ui.add(
+                                egui::Slider::new(&mut self.playback_speed, 0.25..=4.0)
+                                    .logarithmic(true)
+                                    .show_value(false),
+                            )
+                            .on_hover_text("Скорость предпросмотра и экспорта");
+                        });
+                        ui.label(
+                            RichText::new(format!("{:.2}×", self.playback_speed))
+                                .size(13.5)
+                                .color(TEXT),
+                        );
+
+                        if side >= 580.0 {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let expected = self.last_settle_steps.unwrap_or(680).max(1) as f32;
+                                let fraction = if self.preview.finished {
+                                    1.0
+                                } else {
+                                    self.preview.steps_done as f32 / expected
+                                };
+                                paint_bar(ui, 112.0, 6.0, fraction);
+                            });
+                        }
+                    });
+                } else {
+                    ui.add_space(4.0);
+                    ui.label(faint(13.0, "Подготовка…"));
+                }
+            }
+        }
+
+        ui.add_space(6.0);
+
+        // ----- Row 2: caption + status -------------------------------------
+        ui.horizontal(|ui| {
+            let caption = match self.view_mode {
+                ViewMode::Result => format!(
+                    "{} · {} · {}×{} · {}",
+                    ref_name,
+                    bg_name,
+                    self.resolution,
+                    self.resolution,
+                    self.algorithm.label()
+                ),
+                ViewMode::Overlap => format!("Совмещение · {ref_name} + {bg_name}"),
+            };
+            ui.label(faint(12.5, caption));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.view_mode == ViewMode::Result && self.dirty && self.job.is_none() {
+                    ui.label(RichText::new("обновляем…").size(12.5).color(ACCENT));
+                } else if self.view_mode == ViewMode::Overlap && self.dirty {
+                    ui.label(
+                        RichText::new("настройки изменены")
+                            .size(12.5)
+                            .color(TEXT_FAINT),
+                    );
+                }
             });
+        });
     }
 
     fn central_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(11, 11, 15))
-                    .inner_margin(egui::Margin::same(16)),
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(18, 14)),
             )
             .show(ctx, |ui| {
                 if !self.both_images_loaded() {
@@ -1509,169 +2053,304 @@ impl KirillifyApp {
                     return;
                 }
 
-                let exporting = self.export.is_some();
-                let algo_mode = self.job.is_some() || self.preview_image.is_some();
-                let anim_mode = self.last_good.is_some() && !algo_mode;
-                // While waiting for the first intermediate image there is
-                // nothing to show yet, so use the placeholder instead of the
-                // freshly allocated (black) color texture.
-                let waiting_for_preview = self.job.is_some() && self.preview_image.is_none();
-                let has_tex = self.egui_tex_id.is_some()
-                    && !waiting_for_preview
-                    && (self.preview_image.is_some() || anim_mode);
-
                 let avail = ui.available_size();
-                let strip_h = 46.0;
-                let side = avail.x.min(avail.y - strip_h - 6.0).max(180.0).floor();
+                let switch_h = 34.0;
+                let strip_h = 84.0;
+                let side = (avail.x.min(avail.y - switch_h - strip_h - 18.0))
+                    .max(220.0)
+                    .floor();
 
                 ui.vertical_centered(|ui| {
-                    if has_tex {
-                        let id = self.egui_tex_id.expect("texture is registered");
-                        let resp = ui.add(
-                            egui::Image::new((id, egui::vec2(side, side)))
-                                .corner_radius(18.0)
-                                .fit_to_exact_size(egui::vec2(side, side)),
-                        );
-                        ui.painter().rect_stroke(
-                            resp.rect,
-                            18.0,
-                            Stroke::new(1.0_f32, BORDER),
-                            egui::StrokeKind::Inside,
-                        );
-                    } else {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-                        let painter = ui.painter_at(rect);
-                        painter.rect_filled(rect, 18.0, CARD_BG);
-                        painter.rect_stroke(
-                            rect,
-                            18.0,
-                            Stroke::new(1.0_f32, BORDER),
-                            egui::StrokeKind::Inside,
-                        );
-                        if self.paused {
-                            painter.text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                "Расчёт отменён",
-                                FontId::new(20.0, FontFamily::Proportional),
-                                Color32::from_rgb(224, 224, 234),
-                            );
+                    let selected = match self.view_mode {
+                        ViewMode::Result => 0,
+                        ViewMode::Overlap => 1,
+                    };
+                    if let Some(clicked) =
+                        segmented(ui, side, &["Результат", "Совмещение"], selected)
+                    {
+                        self.view_mode = if clicked == 0 {
+                            ViewMode::Result
                         } else {
-                            let time = ui.input(|i| i.time) as f32;
-                            paint_spinner(
-                                &painter,
-                                rect.center() - egui::vec2(0.0, 18.0),
-                                15.0,
-                                time,
-                                ACCENT,
-                            );
-                            painter.text(
-                                rect.center() + egui::vec2(0.0, 22.0),
-                                Align2::CENTER_CENTER,
-                                "Вычисляем…",
-                                FontId::new(19.0, FontFamily::Proportional),
-                                TEXT_DIM,
-                            );
-                        }
+                            ViewMode::Overlap
+                        };
+                    }
+                    ui.add_space(8.0);
+
+                    match self.view_mode {
+                        ViewMode::Result => self.result_canvas_ui(ui, side),
+                        ViewMode::Overlap => self.overlap_canvas_ui(ui, side),
                     }
 
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(side, strip_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
+                        Layout::top_down(Align::Min),
                         |ui| {
-                            if exporting {
-                                if let Some(export) = &self.export {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Экспорт {}… кадр {}",
-                                            export.kind.label(),
-                                            export.frame_index + 1
-                                        ))
-                                        .color(TEXT_DIM),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.button("Отменить экспорт").clicked()
-                                            {
-                                                actions.push(UiAction::CancelExport);
-                                            }
-                                        },
-                                    );
-                                }
-                            } else if self.job.is_some() {
-                                let progress = if self.last_progress <= 0.0 {
-                                    0.02
-                                } else {
-                                    self.last_progress.clamp(0.0, 1.0)
-                                };
-                                ui.add(
-                                    egui::ProgressBar::new(progress)
-                                        .animate(true)
-                                        .show_percentage()
-                                        .desired_width((side - 122.0).max(120.0)),
-                                );
-                                if ui
-                                    .button("Отменить")
-                                    .on_hover_text(
-                                        "Остановить расчёт и вернуться к предыдущему результату",
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::CancelJob);
-                                }
-                            } else if self.paused {
-                                if ui.button("Запустить снова").clicked() {
-                                    actions.push(UiAction::ResumeJob);
-                                }
-                                ui.label(
-                                    RichText::new(
-                                        "Расчёт остановлен. Измени настройки или запусти ещё раз.",
-                                    )
-                                    .color(TEXT_DIM)
-                                    .size(13.0),
-                                );
-                            } else if let Some(good) = &self.last_good {
-                                let p = good.params;
-                                let ref_name = self
-                                    .reference
-                                    .as_ref()
-                                    .map(|i| i.name.clone())
-                                    .unwrap_or_default();
-                                let bg_name = self
-                                    .background
-                                    .as_ref()
-                                    .map(|i| i.name.clone())
-                                    .unwrap_or_default();
-                                let caption = format!(
-                                    "{} · {} · {}×{} · алгоритм: {}",
-                                    ref_name,
-                                    bg_name,
-                                    p.resolution,
-                                    p.resolution,
-                                    p.algorithm.label()
-                                );
-                                ui.label(RichText::new(caption).color(TEXT_DIM).size(13.0));
-                                if self.dirty {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new("обновляем…")
-                                                    .color(ACCENT)
-                                                    .size(13.0),
-                                            );
-                                        },
-                                    );
-                                }
-                            }
+                            self.canvas_strip_ui(ui, side, actions);
                         },
                     );
                 });
             });
     }
+
+    // -----------------------------------------------------------------------
+    // Onboarding
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn onboarding_card(
+        ui: &mut egui::Ui,
+        title: &str,
+        description: &str,
+        button_label: &str,
+        loaded: Option<&(TextureHandle, String, Option<&'static str>)>,
+        builtins: &[BuiltinEntry],
+        card_width: f32,
+        emphasize_button: bool,
+        actions: &mut Vec<UiAction>,
+        pick_action: UiAction,
+        builtin_is_reference: bool,
+    ) {
+        egui::Frame::new()
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(18.0)
+            .inner_margin(egui::Margin::same(20))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(card_width - 40.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(bold(18.0, title).color(TEXT));
+                        if loaded.is_some() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("выбрано").size(12.5).color(ACCENT));
+                            });
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.label(dim(13.5, description));
+                    ui.add_space(10.0);
+
+                    if let Some((tex, name, _)) = loaded {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.add(
+                                egui::Image::new((tex.id(), egui::vec2(124.0, 124.0)))
+                                    .corner_radius(12.0)
+                                    .fit_to_exact_size(egui::vec2(124.0, 124.0)),
+                            );
+                            ui.vertical(|ui| {
+                                ui.add_space(8.0);
+                                ui.label(bold(15.0, assets::truncate_name(name, 22)).color(TEXT))
+                                    .on_hover_text(name);
+                                ui.label(dim(13.0, "можно заменить в любой момент"));
+                            });
+                        });
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 124.0),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, 12.0, INPUT_BG);
+                        painter.rect_stroke(
+                            rect,
+                            12.0,
+                            Stroke::new(1.0_f32, HAIRLINE),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "PNG, JPG или WebP",
+                            FontId::new(13.5, FontFamily::Proportional),
+                            TEXT_FAINT,
+                        );
+                    }
+
+                    ui.add_space(12.0);
+                    let btn_size = egui::vec2(ui.available_width(), 40.0);
+                    let clicked = if emphasize_button {
+                        accent_button(ui, button_label, btn_size, true).clicked()
+                    } else {
+                        ui.add(
+                            egui::Button::new(RichText::new(button_label).size(14.5))
+                                .min_size(btn_size),
+                        )
+                        .clicked()
+                    };
+                    if clicked {
+                        actions.push(pick_action);
+                    }
+
+                    ui.add_space(14.0);
+                    ui.label(faint(12.5, "Или выбери из встроенных"));
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let selected_builtin = loaded.and_then(|(_, _, b)| *b);
+                        for (i, entry) in builtins.iter().enumerate() {
+                            let selected = selected_builtin == Some(entry.name);
+                            let resp = ui
+                                .add(
+                                    egui::Image::new(&entry.thumb)
+                                        .fit_to_exact_size(egui::vec2(60.0, 60.0))
+                                        .corner_radius(10.0)
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(entry.name);
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    resp.rect.expand(2.0),
+                                    11.0,
+                                    Stroke::new(2.0_f32, ACCENT),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                            if resp.clicked() {
+                                actions.push(if builtin_is_reference {
+                                    UiAction::UseBuiltinReference(i)
+                                } else {
+                                    UiAction::UseBuiltinBackground(i)
+                                });
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn onboarding_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+        let avail = ui.available_size();
+
+        // Precompute preview textures for already selected pictures.
+        let ref_loaded: Option<(TextureHandle, String, Option<&'static str>)> =
+            if let Some(img) = self.reference.as_ref() {
+                let t = self
+                    .ref_transformed
+                    .get(img.id, &img.img, self.ref_transform);
+                let tex = crop_preview_texture(
+                    ui.ctx(),
+                    "ref_card",
+                    img.id,
+                    self.ref_transform.to_bits(),
+                    &t,
+                    self.ref_crop,
+                    124,
+                    &mut self.ref_preview,
+                );
+                Some((tex, img.name.clone(), img.builtin))
+            } else {
+                None
+            };
+        let bg_loaded: Option<(TextureHandle, String, Option<&'static str>)> =
+            if let Some(img) = self.background.as_ref() {
+                let t = self.bg_transformed.get(img.id, &img.img, self.bg_transform);
+                let tex = crop_preview_texture(
+                    ui.ctx(),
+                    "bg_card",
+                    img.id,
+                    self.bg_transform.to_bits(),
+                    &t,
+                    self.bg_crop,
+                    124,
+                    &mut self.bg_preview,
+                );
+                Some((tex, img.name.clone(), img.builtin))
+            } else {
+                None
+            };
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.add_space((avail.y * 0.05).clamp(12.0, 52.0));
+                    ui.label(bold(32.0, "Преврати любую картинку в Кирилла").color(TEXT));
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Загрузи референс — на кого превращаем, и фон — из чего собираем.\nКак только обе картинки будут готовы, превращение запустится само.",
+                        )
+                        .size(15.0)
+                        .color(TEXT_DIM),
+                    );
+                    ui.add_space(26.0);
+
+                    let wide = avail.x >= 860.0;
+                    let card_w = if wide {
+                        ((avail.x - 24.0) / 2.0).clamp(360.0, 460.0)
+                    } else {
+                        (avail.x - 8.0).clamp(300.0, 520.0)
+                    };
+                    if wide {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 20.0;
+                            Self::onboarding_card(
+                                ui,
+                                "Референс",
+                                "На кого превращаем. Лучше всего подойдут портреты, где хорошо видно лицо.",
+                                "Загрузить референс",
+                                ref_loaded.as_ref(),
+                                &self.builtin_refs,
+                                card_w,
+                                ref_loaded.is_none(),
+                                actions,
+                                UiAction::PickReference,
+                                true,
+                            );
+                            Self::onboarding_card(
+                                ui,
+                                "Фон",
+                                "Картинка, из пикселей которой соберём референс. Чем контрастнее и цветастее — тем интереснее.",
+                                "Загрузить фон",
+                                bg_loaded.as_ref(),
+                                &self.builtin_bgs,
+                                card_w,
+                                bg_loaded.is_none(),
+                                actions,
+                                UiAction::PickBackground,
+                                false,
+                            );
+                        });
+                    } else {
+                        Self::onboarding_card(
+                            ui,
+                            "Референс",
+                            "На кого превращаем. Лучше всего подойдут портреты, где хорошо видно лицо.",
+                            "Загрузить референс",
+                            ref_loaded.as_ref(),
+                            &self.builtin_refs,
+                            card_w,
+                            ref_loaded.is_none(),
+                            actions,
+                            UiAction::PickReference,
+                            true,
+                        );
+                        ui.add_space(14.0);
+                        Self::onboarding_card(
+                            ui,
+                            "Фон",
+                            "Картинка, из пикселей которой соберём референс. Чем контрастнее и цветастее — тем интереснее.",
+                            "Загрузить фон",
+                            bg_loaded.as_ref(),
+                            &self.builtin_bgs,
+                            card_w,
+                            bg_loaded.is_none(),
+                            actions,
+                            UiAction::PickBackground,
+                            false,
+                        );
+                    }
+                    ui.add_space(20.0);
+                });
+            });
+    }
+
+    // -----------------------------------------------------------------------
+    // Modals
+    // -----------------------------------------------------------------------
 
     fn modals_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         if let Some(export) = &self.export {
@@ -1681,29 +2360,41 @@ impl KirillifyApp {
                 ((export.frame_index as f32 + 1.0) / export.estimated_frames.max(1) as f32)
                     .min(0.97)
             };
-            let title = format!("Экспорт {}", export.kind.label());
+            let title = format!(
+                "Экспорт {} · {}×{}",
+                export.kind.label(),
+                export.size,
+                export.size
+            );
             let frames_text = format!(
                 "{} из ~{} кадров",
                 export.frame_index + 1,
                 export.estimated_frames
             );
             let mut cancel = false;
-            egui::Modal::new(egui::Id::new("export_progress_modal")).show(ctx, |ui| {
-                ui.set_width(320.0);
-                ui.label(bold(18.0, title));
-                ui.add_space(8.0);
-                ui.add(
-                    egui::ProgressBar::new(progress)
-                        .animate(true)
-                        .show_percentage(),
-                );
-                ui.add_space(2.0);
-                ui.label(RichText::new(frames_text).color(TEXT_DIM).size(12.5));
-                ui.add_space(10.0);
-                if ui.button("Отмена").clicked() {
-                    cancel = true;
-                }
-            });
+            egui::Modal::new(egui::Id::new("export_progress_modal"))
+                .frame(modal_frame())
+                .show(ctx, |ui| {
+                    ui.set_width(330.0);
+                    ui.label(bold(17.0, title).color(TEXT));
+                    ui.add_space(12.0);
+                    paint_bar(ui, 330.0, 8.0, progress);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(faint(12.5, frames_text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.0}%", progress * 100.0))
+                                    .size(12.5)
+                                    .color(TEXT_DIM),
+                            );
+                        });
+                    });
+                    ui.add_space(12.0);
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                });
             if cancel {
                 actions.push(UiAction::CancelExport);
             }
@@ -1712,44 +2403,56 @@ impl KirillifyApp {
         if let Some(modal) = &self.export_modal {
             let mut close = false;
             let mut reveal: Option<PathBuf> = None;
-            egui::Modal::new(egui::Id::new("export_result_modal")).show(ctx, |ui| {
-                ui.set_width(360.0);
-                match modal {
-                    ExportModal::Done(path) => {
-                        ui.label(bold(19.0, "Готово!"));
-                        ui.add_space(4.0);
-                        ui.label("Файл сохранён:");
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(path.display().to_string())
-                                    .color(TEXT_DIM)
-                                    .size(12.5),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Открыть папку").clicked() {
-                                reveal = Some(path.clone());
-                            }
+            egui::Modal::new(egui::Id::new("export_result_modal"))
+                .frame(modal_frame())
+                .show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    match modal {
+                        ExportModal::Done(path) => {
+                            ui.label(bold(19.0, "Готово").color(TEXT));
+                            ui.add_space(6.0);
+                            ui.label(dim(13.5, "Файл сохранён:"));
+                            ui.add_space(4.0);
+                            egui::Frame::new()
+                                .fill(INPUT_BG)
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(path.display().to_string())
+                                                .size(12.5)
+                                                .color(TEXT_DIM)
+                                                .family(FontFamily::Monospace),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Закрыть").clicked() {
+                                    close = true;
+                                }
+                                let open_resp =
+                                    accent_button(ui, "Открыть папку", egui::vec2(0.0, 0.0), true);
+                                if open_resp.clicked() {
+                                    reveal = Some(path.clone());
+                                }
+                            });
+                        }
+                        ExportModal::Error(err) => {
+                            ui.label(bold(19.0, "Не удалось экспортировать").color(TEXT));
+                            ui.add_space(8.0);
+                            ui.add(egui::Label::new(dim(13.5, err.as_str())).wrap());
+                            ui.add_space(14.0);
                             if ui.button("Закрыть").clicked() {
                                 close = true;
                             }
-                        });
-                    }
-                    ExportModal::Error(err) => {
-                        ui.label(bold(19.0, "Не удалось экспортировать"));
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(RichText::new(err.as_str()).color(TEXT_DIM)).wrap(),
-                        );
-                        ui.add_space(10.0);
-                        if ui.button("Закрыть").clicked() {
-                            close = true;
                         }
                     }
-                }
-            });
+                });
             if let Some(p) = reveal {
                 actions.push(UiAction::RevealExport(p));
             }
@@ -1760,14 +2463,14 @@ impl KirillifyApp {
 
         if let Some(err) = &self.error_message {
             let mut close = false;
-            egui::Window::new("Ошибка")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            egui::Modal::new(egui::Id::new("error_modal"))
+                .frame(modal_frame())
                 .show(ctx, |ui| {
-                    ui.set_max_width(420.0);
-                    ui.label(err.as_str());
-                    ui.add_space(6.0);
+                    ui.set_width(380.0);
+                    ui.label(bold(17.0, "Ошибка").color(TEXT));
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(dim(13.5, err.as_str())).wrap());
+                    ui.add_space(14.0);
                     if ui.button("Закрыть").clicked() {
                         close = true;
                     }

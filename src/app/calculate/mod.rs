@@ -136,6 +136,7 @@ pub fn process(
     let weights: Vec<u8> = if input.focus_subject {
         crate::app::subject::weights_for_job(
             input.reference_id,
+            input.reference_transform,
             &input.reference,
             input.target_crop,
             input.sidelen,
@@ -301,6 +302,7 @@ fn process_genetic(
         weights,
         input.sidelen,
         input.proximity_importance,
+        input.variant,
         tx,
         cancel,
     ) {

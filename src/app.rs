@@ -22,9 +22,11 @@ use wgpu::util::DeviceExt;
 
 use crate::app::assets::BuiltinPic;
 use crate::app::calculate::ProgressMsg;
-use crate::app::calculate::util::{Algorithm, CropScale, DEFAULT_GRID, DEFAULT_PROXIMITY};
-use crate::app::export::{ExportEncoder, ExportKind};
-use crate::app::morph_sim::Sim;
+use crate::app::calculate::util::{
+    Algorithm, CropScale, DEFAULT_GRID, DEFAULT_PROXIMITY, ImageTransform,
+};
+use crate::app::export::{ExportEncoder, ExportKind, GIF_RESOLUTION, MP4_RESOLUTION};
+use crate::app::morph_sim::{AnimSettings, Sim};
 use crate::app::preset::Preset;
 
 /// Resolution of the GPU canvas used for the live preview.
@@ -32,12 +34,19 @@ pub(crate) const PREVIEW_RESOLUTION: u32 = 2048;
 /// Size of the built-in picture thumbnails in the picker.
 pub(crate) const THUMB_SIZE: u32 = 96;
 
-pub(crate) const ACCENT: Color32 = Color32::from_rgb(160, 132, 255);
-pub(crate) const ACCENT_DIM: Color32 = Color32::from_rgb(92, 74, 156);
-pub(crate) const PANEL_BG: Color32 = Color32::from_rgb(17, 17, 22);
-pub(crate) const CARD_BG: Color32 = Color32::from_rgb(25, 25, 32);
-pub(crate) const BORDER: Color32 = Color32::from_rgb(46, 46, 58);
-pub(crate) const TEXT_DIM: Color32 = Color32::from_rgb(152, 152, 168);
+// Warm charcoal + persimmon palette: darkroom-like, no generic purple neon.
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(242, 118, 59);
+pub(crate) const ON_ACCENT: Color32 = Color32::from_rgb(28, 15, 7);
+pub(crate) const ACCENT_SOFT: Color32 = Color32::from_rgb(58, 35, 23);
+pub(crate) const BG: Color32 = Color32::from_rgb(13, 12, 10);
+pub(crate) const PANEL_BG: Color32 = Color32::from_rgb(20, 18, 15);
+pub(crate) const CARD_BG: Color32 = Color32::from_rgb(28, 25, 22);
+pub(crate) const INPUT_BG: Color32 = Color32::from_rgb(15, 13, 11);
+pub(crate) const BORDER: Color32 = Color32::from_rgb(44, 39, 34);
+pub(crate) const HAIRLINE: Color32 = Color32::from_rgb(54, 48, 42);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(244, 239, 230);
+pub(crate) const TEXT_DIM: Color32 = Color32::from_rgb(167, 158, 144);
+pub(crate) const TEXT_FAINT: Color32 = Color32::from_rgb(124, 116, 104);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -84,18 +93,72 @@ pub(crate) struct LoadedImage {
     pub builtin: Option<&'static str>,
 }
 
+/// Cached transformed (rotated / mirrored) version of a loaded picture.
+#[derive(Default)]
+pub(crate) struct TransformedCache {
+    key: Option<(u64, ImageTransform)>,
+    img: Option<Arc<RgbImage>>,
+}
+
+impl TransformedCache {
+    pub fn get(
+        &mut self,
+        id: u64,
+        source: &Arc<RgbImage>,
+        transform: ImageTransform,
+    ) -> Arc<RgbImage> {
+        let key = (id, transform);
+        if self.key != Some(key) || self.img.is_none() {
+            let img = if transform.is_identity() {
+                Arc::clone(source)
+            } else {
+                Arc::new(transform.apply(source))
+            };
+            self.img = Some(img);
+            self.key = Some(key);
+        }
+        Arc::clone(self.img.as_ref().expect("transformed image"))
+    }
+}
+
+/// Key of a cached square WYSIWYG crop preview:
+/// image id, transform bits, crop x/y/scale bits, preview size.
+pub(crate) type CropPreviewKey = (u64, u32, u32, u32, u32, u32);
+
 /// Cached square preview of a crop selection.
 #[derive(Default)]
 pub(crate) struct CropPreviewCache {
-    pub key: Option<(u64, CropScale, u32)>,
+    pub key: Option<CropPreviewKey>,
     pub tex: Option<egui::TextureHandle>,
 }
 
-/// Cached 50/50 blend of both cropped images.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct OverlapKey {
+    pub size: u32,
+    pub blend_permille: u16,
+    pub ref_id: u64,
+    pub ref_t: u32,
+    pub ref_x: u32,
+    pub ref_y: u32,
+    pub ref_s: u32,
+    pub bg_id: u64,
+    pub bg_t: u32,
+    pub bg_x: u32,
+    pub bg_y: u32,
+    pub bg_s: u32,
+}
+
+/// Cached big crossfade preview of both cropped pictures.
 #[derive(Default)]
 pub(crate) struct OverlapCache {
-    pub key: Option<(u64, CropScale, u64, CropScale)>,
+    pub key: Option<OverlapKey>,
     pub tex: Option<egui::TextureHandle>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewMode {
+    Result,
+    Overlap,
 }
 
 /// Playback state of the animation preview.
@@ -126,8 +189,11 @@ pub(crate) struct UiParams {
     pub proximity: i64,
     pub algorithm: Algorithm,
     pub focus_subject: bool,
+    pub variant: u64,
     pub ref_crop: CropScale,
     pub bg_crop: CropScale,
+    pub ref_transform: ImageTransform,
+    pub bg_transform: ImageTransform,
 }
 
 pub(crate) struct LastGood {
@@ -150,6 +216,7 @@ pub(crate) struct ExportReadback {
 /// State of an export that is currently being recorded frame by frame.
 pub(crate) struct ExportState {
     pub kind: ExportKind,
+    pub size: u32,
     pub path: PathBuf,
     pub encoder: ExportEncoder,
     pub speed: f32,
@@ -175,8 +242,15 @@ pub struct KirillifyApp {
     pub(crate) proximity: i64,
     pub(crate) algorithm: Algorithm,
     pub(crate) focus_subject: bool,
+    pub(crate) variant: u64,
     pub(crate) ref_crop: CropScale,
     pub(crate) bg_crop: CropScale,
+    pub(crate) ref_transform: ImageTransform,
+    pub(crate) bg_transform: ImageTransform,
+    pub(crate) view_mode: ViewMode,
+    pub(crate) overlap_blend: f32,
+    pub(crate) gif_size: u32,
+    pub(crate) mp4_size: u32,
     pub(crate) playback_speed: f32,
     pub(crate) looping: bool,
     pub(crate) preview: PreviewState,
@@ -209,6 +283,8 @@ pub struct KirillifyApp {
     pub(crate) ref_preview: CropPreviewCache,
     pub(crate) bg_preview: CropPreviewCache,
     pub(crate) overlap_preview: OverlapCache,
+    pub(crate) ref_transformed: TransformedCache,
+    pub(crate) bg_transformed: TransformedCache,
 }
 
 /// All wgpu resources needed to draw the Voronoi-shaded morph animation.
@@ -221,6 +297,7 @@ pub(crate) struct GpuCanvas {
     pub seeds: Vec<SeedPos>,
     pub colors: Vec<SeedColor>,
     pub sim: Sim,
+    pub anim: AnimSettings,
 
     seed_buf: wgpu::Buffer,
     color_buf: wgpu::Buffer,
@@ -309,8 +386,9 @@ impl GpuCanvas {
         queue: &wgpu::Queue,
         size: (u32, u32),
         source: Preset,
+        anim: AnimSettings,
     ) -> Self {
-        let (seed_count, mut seeds, colors, mut sim) = morph_sim::init_image(size.0, source);
+        let (seed_count, mut seeds, colors, mut sim) = morph_sim::init_image(size.0, source, anim);
         sim.prepare_play(&mut seeds, false);
 
         // === Buffers ===
@@ -695,6 +773,7 @@ impl GpuCanvas {
             seeds,
             colors,
             sim,
+            anim,
 
             seed_buf,
             color_buf,
@@ -786,9 +865,16 @@ impl GpuCanvas {
     /// Replaces the current simulation with a freshly initialized one for
     /// `source` at the current canvas size, starting at the "source" state.
     pub fn change_sim(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, source: Preset) {
-        let (seed_count, mut seeds, colors, mut sim) = morph_sim::init_image(self.size.0, source);
+        let (seed_count, mut seeds, colors, mut sim) =
+            morph_sim::init_image(self.size.0, source, self.anim);
         sim.prepare_play(&mut seeds, false);
         self.apply_sim_init(device, queue, seed_count, seeds, colors, sim);
+    }
+
+    /// Updates the animation physics live without restarting the morph.
+    pub fn set_dynamics(&mut self, anim: AnimSettings) {
+        self.anim = anim;
+        self.sim.set_dynamics(anim);
     }
 
     fn make_ids_texture(
@@ -1453,6 +1539,7 @@ impl KirillifyApp {
             queue,
             (PREVIEW_RESOLUTION, PREVIEW_RESOLUTION),
             dummy_preset(),
+            AnimSettings::default(),
         );
 
         Self {
@@ -1463,8 +1550,15 @@ impl KirillifyApp {
             proximity: DEFAULT_PROXIMITY,
             algorithm: Algorithm::Genetic,
             focus_subject: true,
+            variant: 0,
             ref_crop: CropScale::identity(),
             bg_crop: CropScale::identity(),
+            ref_transform: ImageTransform::identity(),
+            bg_transform: ImageTransform::identity(),
+            view_mode: ViewMode::Result,
+            overlap_blend: 0.5,
+            gif_size: GIF_RESOLUTION,
+            mp4_size: MP4_RESOLUTION,
             playback_speed: 1.0,
             looping: true,
             preview: PreviewState::default(),
@@ -1493,6 +1587,8 @@ impl KirillifyApp {
             ref_preview: CropPreviewCache::default(),
             bg_preview: CropPreviewCache::default(),
             overlap_preview: OverlapCache::default(),
+            ref_transformed: TransformedCache::default(),
+            bg_transformed: TransformedCache::default(),
         }
     }
 

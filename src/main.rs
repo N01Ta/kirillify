@@ -29,8 +29,8 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 840.0])
-            .with_min_inner_size([780.0, 560.0])
+            .with_inner_size([1240.0, 830.0])
+            .with_min_inner_size([860.0, 600.0])
             .with_title("kirillify")
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))

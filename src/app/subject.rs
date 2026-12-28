@@ -154,21 +154,23 @@ pub fn weights_for_grid(subject: &SubjectMask, sidelen: u32) -> Option<Vec<u8>> 
     }
 }
 
-type MaskKey = (u64, u32, u32, u32);
+type MaskKey = (u64, u32, u32, u32, u32);
 
 static MASK_CACHE: OnceLock<Mutex<Option<(MaskKey, SubjectMask)>>> = OnceLock::new();
 
 /// Weights for the target grid of a job. The (slow) neural network inference is
-/// cached per reference image and crop, so changing resolution or proximity
-/// reuses the mask.
+/// cached per reference image, transform and crop, so changing resolution or
+/// proximity reuses the mask.
 pub fn weights_for_job(
     reference_id: u64,
+    transform_bits: u32,
     reference: &RgbImage,
     crop: CropScale,
     sidelen: u32,
 ) -> Vec<u8> {
     let key: MaskKey = (
         reference_id,
+        transform_bits,
         crop.x.to_bits(),
         crop.y.to_bits(),
         crop.scale.to_bits(),

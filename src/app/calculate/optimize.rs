@@ -253,6 +253,7 @@ impl Optimizer {
         weights: &[u8],
         sidelen: u32,
         proximity: i64,
+        variant: u64,
     ) -> Self {
         let w = sidelen as usize;
         let n = w * w;
@@ -295,7 +296,11 @@ impl Optimizer {
             cost,
             stamp: vec![0; n],
             cur_stamp: 0,
-            rng: Rng::new(0x1234_5678_9ABC_DEF1 ^ (sidelen as u64).wrapping_mul(0x9E37_79B9)),
+            rng: Rng::new(
+                0x1234_5678_9ABC_DEF1
+                    ^ (sidelen as u64).wrapping_mul(0x9E37_79B9)
+                    ^ variant.wrapping_mul(0xD1B5_4A32_D192_ED03),
+            ),
             eval: pick_eval(),
             batch: Batch::new(),
             accepts: 0,
@@ -494,11 +499,18 @@ impl Optimizer {
         // Report the initial state.
         self.apply_weights(tx, 0.0);
 
+        // Budgets are capped so that even a 1024x1024 grid finishes in a few
+        // seconds instead of minutes.
+        const GUIDED_TRIALS_CAP: u32 = 1_200_000;
+        const LOCAL_TRIALS_CAP: u32 = 1_200_000;
+
         // ----- Phase 1: colour-guided swaps --------------------------------
         let active_n = self.active.len().max(1) as u32;
-        let guided_gen_trials = (active_n * 10).max(LANES as u32 * 4);
+        let guided_gen_trials = (active_n.saturating_mul(10))
+            .min(GUIDED_TRIALS_CAP)
+            .max(LANES as u32 * 4);
         let mut guided_gens = 0;
-        while guided_gens < 60 {
+        while guided_gens < 40 {
             if cancel.load(Ordering::Relaxed) {
                 tx.send(ProgressMsg::Cancelled);
                 return None;
@@ -522,7 +534,9 @@ impl Optimizer {
 
         // ----- Phase 2: local random refinement ----------------------------
         let mut radius = (self.w as i32 / 8).max(3);
-        let local_gen_trials = (n as u32 * 6).max(LANES as u32 * 8);
+        let local_gen_trials = ((n as u32).saturating_mul(6))
+            .min(LOCAL_TRIALS_CAP)
+            .max(LANES as u32 * 8);
         let mut local_gens = 0;
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -541,7 +555,7 @@ impl Optimizer {
             }
             radius = ((radius as f32) * 0.86).floor() as i32;
             radius = radius.max(1);
-            if local_gens > 80 {
+            if local_gens > 45 || (radius <= 2 && local_gens > 30) {
                 break;
             }
             if last_report.elapsed().as_millis() >= 60 {
@@ -575,15 +589,24 @@ impl Optimizer {
 /// Optimizes the assignment of source pixels to target cells.
 ///
 /// Returns `None` when cancelled.
+#[allow(clippy::too_many_arguments)]
 pub fn optimize(
     source_pixels: &[(u8, u8, u8)],
     target_pixels: &[(u8, u8, u8)],
     weights: &[u8],
     sidelen: u32,
     proximity: i64,
+    variant: u64,
     tx: &mut impl ProgressSink,
     cancel: &AtomicBool,
 ) -> Option<Vec<usize>> {
-    let mut opt = Optimizer::new(source_pixels, target_pixels, weights, sidelen, proximity);
+    let mut opt = Optimizer::new(
+        source_pixels,
+        target_pixels,
+        weights,
+        sidelen,
+        proximity,
+        variant,
+    );
     opt.run(tx, cancel)
 }

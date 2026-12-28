@@ -16,10 +16,12 @@ use crate::app::SeedColor;
 pub const SIM_HZ: f32 = 60.0;
 
 pub const GIF_RESOLUTION: u32 = 360;
+pub const GIF_SIZE_OPTIONS: [u32; 4] = [320, 360, 400, 480];
 pub const GIF_NOMINAL_FPS: f32 = 8.0;
-pub const GIF_MAX_SIZE: usize = 10 * 1024 * 1024;
+pub const GIF_MAX_SIZE: usize = 14 * 1024 * 1024;
 
 pub const MP4_RESOLUTION: u32 = 720;
+pub const MP4_SIZE_OPTIONS: [u32; 3] = [540, 720, 1080];
 pub const MP4_FPS: u32 = 30;
 pub const MP4_BITRATE_BPS: u32 = 4_000_000;
 const MP4_TIMESCALE: u32 = 30_000;
@@ -50,13 +52,6 @@ impl ExportKind {
         match self {
             ExportKind::Gif => "GIF",
             ExportKind::Mp4 => "MP4",
-        }
-    }
-
-    pub fn resolution(self) -> u32 {
-        match self {
-            ExportKind::Gif => GIF_RESOLUTION,
-            ExportKind::Mp4 => MP4_RESOLUTION,
         }
     }
 
@@ -105,7 +100,7 @@ pub struct GifEncoderState {
 }
 
 impl GifEncoderState {
-    pub fn new(active_colors: &[SeedColor], speed: f32) -> Result<Self, String> {
+    pub fn new(active_colors: &[SeedColor], speed: f32, size: u32) -> Result<Self, String> {
         let colors = active_colors
             .iter()
             .flat_map(|s| {
@@ -114,21 +109,17 @@ impl GifEncoderState {
             })
             .collect::<Vec<u8>>();
         let palette = NeuQuant::new(1, 256, &colors);
-        let mut encoder = gif::Encoder::new(
-            vec![],
-            GIF_RESOLUTION as u16,
-            GIF_RESOLUTION as u16,
-            &palette.color_map_rgb(),
-        )
-        .map_err(|e| format!("GIF: {e}"))?;
+        let mut encoder =
+            gif::Encoder::new(vec![], size as u16, size as u16, &palette.color_map_rgb())
+                .map_err(|e| format!("GIF: {e}"))?;
         encoder
             .set_repeat(gif::Repeat::Infinite)
             .map_err(|e| format!("GIF: {e}"))?;
         Ok(Self {
             encoder,
             palette,
-            width: GIF_RESOLUTION as u16,
-            height: GIF_RESOLUTION as u16,
+            width: size as u16,
+            height: size as u16,
             delay_cs: ExportKind::Gif.gif_delay_cs(speed),
             size_limit_hit: false,
         })
@@ -219,15 +210,22 @@ fn split_bitstream(raw: &[u8]) -> NalSplit {
 }
 
 impl Mp4EncoderState {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(size: u32) -> Result<Self, String> {
         let api = OpenH264API::from_source();
+        let level = if size > MP4_RESOLUTION {
+            Level::Level_4_0
+        } else {
+            Level::Level_3_1
+        };
+        let bitrate = (MP4_BITRATE_BPS as f32 * (size as f32 / MP4_RESOLUTION as f32).powi(2))
+            .max(1_500_000.0) as u32;
         let config = EncoderConfig::new()
             .rate_control_mode(RateControlMode::Quality)
-            .bitrate(BitRate::from_bps(MP4_BITRATE_BPS))
+            .bitrate(BitRate::from_bps(bitrate))
             .max_frame_rate(FrameRate::from_hz(MP4_FPS as f32))
             .skip_frames(false)
             .profile(Profile::Main)
-            .level(Level::Level_3_1)
+            .level(level)
             .complexity(Complexity::High)
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
             .vui(VuiConfig::bt601())
@@ -239,9 +237,9 @@ impl Mp4EncoderState {
             writer: None,
             sps: None,
             pps: None,
-            yuv: YUVBuffer::new(MP4_RESOLUTION as usize, MP4_RESOLUTION as usize),
-            width: MP4_RESOLUTION as u16,
-            height: MP4_RESOLUTION as u16,
+            yuv: YUVBuffer::new(size as usize, size as usize),
+            width: size as u16,
+            height: size as u16,
             frame_index: 0,
         })
     }
@@ -345,10 +343,17 @@ pub enum ExportEncoder {
 }
 
 impl ExportEncoder {
-    pub fn new(kind: ExportKind, colors: &[SeedColor], speed: f32) -> Result<Self, String> {
+    pub fn new(
+        kind: ExportKind,
+        colors: &[SeedColor],
+        speed: f32,
+        size: u32,
+    ) -> Result<Self, String> {
         match kind {
-            ExportKind::Gif => Ok(ExportEncoder::Gif(GifEncoderState::new(colors, speed)?)),
-            ExportKind::Mp4 => Ok(ExportEncoder::Mp4(Box::new(Mp4EncoderState::new()?))),
+            ExportKind::Gif => Ok(ExportEncoder::Gif(GifEncoderState::new(
+                colors, speed, size,
+            )?)),
+            ExportKind::Mp4 => Ok(ExportEncoder::Mp4(Box::new(Mp4EncoderState::new(size)?))),
         }
     }
 
