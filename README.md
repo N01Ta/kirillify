@@ -1,7 +1,5 @@
 # kirillify
 
-> революционная новая технология, превращающая любую картинку в Кирилла
-
 ![пример](example.gif)
 
 **kirillify** — это аналог [obamify](https://github.com/Spu7Nix/obamify): загружаешь
