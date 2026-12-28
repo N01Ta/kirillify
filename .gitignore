@@ -1,0 +1,10 @@
+# Build output
+/target
+target_wasm
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+.vscode/*
+.idea/*
+*.swp
