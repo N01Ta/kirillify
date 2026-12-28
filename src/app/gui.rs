@@ -87,35 +87,36 @@ pub(crate) fn install_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = PANEL_BG;
     visuals.window_fill = Color32::from_rgb(24, 24, 31);
-    visuals.window_stroke = Stroke::new(1.0, BORDER);
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.extreme_bg_color = Color32::from_rgb(10, 10, 14);
     visuals.faint_bg_color = Color32::from_rgb(26, 26, 34);
     visuals.selection.bg_fill = Color32::from_rgb(88, 68, 160);
-    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.hyperlink_color = ACCENT;
     visuals.window_corner_radius = egui::CornerRadius::same(14);
 
     visuals.widgets.noninteractive.bg_fill = CARD_BG;
     visuals.widgets.noninteractive.weak_bg_fill = CARD_BG;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(228, 228, 238));
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.noninteractive.fg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgb(228, 228, 238));
 
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 38, 50);
     visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(38, 38, 50);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(56, 56, 72));
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(232, 232, 240));
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 72));
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(232, 232, 240));
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(54, 54, 72);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 54, 72);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_DIM);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_DIM);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.active.bg_fill = Color32::from_rgb(72, 60, 116);
     visuals.widgets.active.weak_bg_fill = Color32::from_rgb(72, 60, 116);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.open.bg_fill = Color32::from_rgb(46, 46, 62);
@@ -173,7 +174,7 @@ fn paint_spinner(
             let alpha = (t * t * 255.0) as u8;
             painter.line_segment(
                 [prev, p],
-                Stroke::new(3.0, color.gamma_multiply(alpha as f32 / 255.0)),
+                Stroke::new(3.0_f32, color.gamma_multiply(alpha as f32 / 255.0)),
             );
         }
         prev = Some(p);
@@ -1313,7 +1314,7 @@ impl KirillifyApp {
     ) {
         egui::Frame::new()
             .fill(CARD_BG)
-            .stroke(Stroke::new(1.0, BORDER))
+            .stroke(Stroke::new(1.0_f32, BORDER))
             .corner_radius(18.0)
             .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
@@ -1385,7 +1386,7 @@ impl KirillifyApp {
                     painter.rect_stroke(
                         rect,
                         12.0,
-                        Stroke::new(1.0, BORDER),
+                        Stroke::new(1.0_f32, BORDER),
                         egui::StrokeKind::Inside,
                     );
                     painter.text(
@@ -1400,7 +1401,7 @@ impl KirillifyApp {
                 ui.add_space(8.0);
                 let btn = egui::Button::new(bold(15.5, button_text))
                     .fill(ACCENT_DIM)
-                    .stroke(Stroke::new(1.0, ACCENT))
+                    .stroke(Stroke::new(1.0_f32, ACCENT))
                     .min_size(egui::vec2(ui.available_width(), 36.0));
                 if ui.add(btn).clicked() {
                     actions.push(action);
@@ -1435,7 +1436,7 @@ impl KirillifyApp {
                             ui.painter().rect_stroke(
                                 resp.rect.expand(2.0),
                                 10.0,
-                                Stroke::new(2.0, ACCENT),
+                                Stroke::new(2.0_f32, ACCENT),
                                 egui::StrokeKind::Outside,
                             );
                         }
@@ -1534,7 +1535,7 @@ impl KirillifyApp {
                         ui.painter().rect_stroke(
                             resp.rect,
                             18.0,
-                            Stroke::new(1.0, BORDER),
+                            Stroke::new(1.0_f32, BORDER),
                             egui::StrokeKind::Inside,
                         );
                     } else {
@@ -1545,7 +1546,7 @@ impl KirillifyApp {
                         painter.rect_stroke(
                             rect,
                             18.0,
-                            Stroke::new(1.0, BORDER),
+                            Stroke::new(1.0_f32, BORDER),
                             egui::StrokeKind::Inside,
                         );
                         if self.paused {

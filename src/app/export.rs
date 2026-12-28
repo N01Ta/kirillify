@@ -135,8 +135,9 @@ impl GifEncoderState {
     }
 
     pub fn add_frame(&mut self, rgba: &[u8]) -> Result<(), String> {
-        let pixels: Vec<u8> = rgba
-            .chunks_exact(4)
+        let (pixels_rgba, _) = rgba.as_chunks::<4>();
+        let pixels: Vec<u8> = pixels_rgba
+            .iter()
             .map(|pix| self.palette.index_of(pix) as u8)
             .collect();
         let mut frame = gif::Frame::from_indexed_pixels(self.width, self.height, pixels, None);
